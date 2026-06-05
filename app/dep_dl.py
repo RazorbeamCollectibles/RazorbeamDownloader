@@ -266,6 +266,8 @@ class DepWorker(QThread):
             install_packages = []
             install_bucket = 0
             stream_done = False
+            finalizing_announced = False
+            pip_success_seen_at = None
             while True:
                 try:
                     raw_line = line_queue.get(timeout=1.0)
@@ -280,6 +282,13 @@ class DepWorker(QThread):
                             f"Installing Python dependencies via pip: {install_bucket}% "
                             f"({install_packages[index]})"
                         )
+                    elif pip_success_seen_at and self._active_process.poll() is None:
+                        elapsed = int(time.monotonic() - pip_success_seen_at)
+                        if elapsed and elapsed % 10 == 0:
+                            self.progress.emit("Installing Python dependencies via pip: finalizing...")
+                        if elapsed > 60:
+                            self._active_process.kill()
+                            raise TimeoutError("pip reported success but did not exit within 60 seconds")
                     continue
                 if raw_line is None:
                     stream_done = True
@@ -324,20 +333,32 @@ class DepWorker(QThread):
                             )
                     elif line.startswith("Successfully installed "):
                         if install_packages:
-                            self.progress.emit("Installing Python dependencies via pip: 100%")
+                            self.progress.emit("Installing Python dependencies via pip: 95% (finalizing)")
                             install_packages = []
+                            finalizing_announced = True
+                        pip_success_seen_at = time.monotonic()
                 if stream_done and self._active_process.poll() is not None:
                     break
-            self._active_process.wait()
+            if not finalizing_announced:
+                self.progress.emit("Installing Python dependencies via pip: 95% (finalizing)")
+            try:
+                self._active_process.wait(timeout=60)
+            except sp.TimeoutExpired as e:
+                self._active_process.kill()
+                self._active_process.wait(timeout=10)
+                raise TimeoutError("pip did not exit after dependency installation") from e
             p = self._active_process
             self._active_process = None
             if p.returncode == 0:
+                self.progress.emit("Installing Python dependencies via pip: 100%")
+                self.progress.emit("Validating Python dependency slot...")
                 reset_python_deps_dir_cache()
                 ensure_python_deps_path()
                 reset_downloaded_dependency_modules()
                 app_workers = sys.modules.get("app_workers")
                 if app_workers is not None:
                     setattr(app_workers, "_DOWNLOAD_WORKER_CLS", None)
+                self.progress.emit("Cleaning old Python dependency slots...")
                 self._prune_old_python_dependency_slots(target_dir)
                 version, channel = self._yt_dlp_metadata(target_dir)
                 self.progress.emit(f"Python dependencies updated: yt-dlp {version} ({channel})")
