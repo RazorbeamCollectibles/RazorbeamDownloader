@@ -18,6 +18,7 @@ from PySide6.QtCore import QThread, Signal
 
 from utils import (
     ROOT,
+    RESOURCE_ROOT,
     BIN_DIR,
     PY_DEPS_ROOT,
     ensure_python_deps_path,
@@ -29,7 +30,7 @@ import subprocess as sp
 logger = logging.getLogger(__name__)
 
 os.environ["PATH"] += os.pathsep + str(BIN_DIR)
-os.environ["PATH"] += os.pathsep + str(ROOT / "bin")  # old version compatibility
+os.environ["PATH"] += os.pathsep + str(RESOURCE_ROOT / "bin")  # old version compatibility
 
 BINARIES = {
     "Windows": {

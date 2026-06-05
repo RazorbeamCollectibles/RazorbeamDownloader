@@ -10,7 +10,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from color_theme import halted_progress_bar_stylesheet, progress_bar_stylesheet, reset_colors, sync_active_colors, ui_color
 from color_schemes import ColorSchemesDialog, ensure_default_scheme
 from sponsorblock import DEFAULT_CATEGORIES as SPONSORBLOCK_DEFAULT_CATEGORIES
-from utils import COOKIES_DIR, ROOT, ItemRoles, TreeColumn, ensure_python_deps_path, load_toml, save_toml, saved_file_identity
+from utils import COOKIES_DIR, RESOURCE_ROOT, ROOT, ItemRoles, TreeColumn, ensure_python_deps_path, load_toml, save_toml, saved_file_identity
 
 logger = logging.getLogger(__name__)
 
@@ -207,9 +207,11 @@ class AppStateMixin:
     def startup_file_text(self):
         if getattr(sys, "frozen", False):
             command = f'start "" "{sys.executable}"'
+            working_dir = os.path.dirname(sys.executable)
         else:
             command = f'start "" "{sys.executable}" "{ROOT / "app.py"}"'
-        return f'@echo off\ncd /d "{ROOT}"\n{command}\n'
+            working_dir = ROOT
+        return f'@echo off\ncd /d "{working_dir}"\n{command}\n'
 
     def set_run_on_startup(self, enabled):
         path = self.startup_file_path()
@@ -386,7 +388,7 @@ class AppStateMixin:
 
     def load_config(self):
         config_path = ROOT / "config.toml"
-        template_path = ROOT / "config.example.toml"
+        template_path = RESOURCE_ROOT / "config.example.toml"
 
         try:
             if not config_path.exists():

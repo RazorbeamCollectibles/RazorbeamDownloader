@@ -4,8 +4,12 @@ import sys
 
 from PySide6 import QtCore
 
-ROOT = Path(__file__).parent
-BIN_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "RazorbeamDownloader" / "dependencies"
+_LOCAL_APPDATA = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+LOCAL_DATA_DIR = _LOCAL_APPDATA / "RazorbeamDownloader"
+RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
+ROOT = LOCAL_DATA_DIR if getattr(sys, "frozen", False) else Path(__file__).parent
+ROOT.mkdir(parents=True, exist_ok=True)
+BIN_DIR = LOCAL_DATA_DIR / "dependencies"
 PY_DEPS_ROOT = BIN_DIR / "python"
 COOKIES_DIR = BIN_DIR / "cookies"
 _PY_DEPS_DIR = None

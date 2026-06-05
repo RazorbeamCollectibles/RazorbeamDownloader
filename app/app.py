@@ -45,7 +45,7 @@ from clipboard_url_mixin import ClipboardUrlMixin
 from app_ui_builder import build_main_window_ui
 from app_bindings_mixin import AppBindingsMixin
 from app_runtime_mixin import AppRuntimeMixin
-from utils import ROOT
+from utils import RESOURCE_ROOT, ROOT
 
 __version__ = ""
 _CRASH_LOG = open(ROOT / "crash.log", "a", encoding="utf-8", buffering=1)
@@ -67,7 +67,7 @@ class MainWindow(AppRuntimeMixin, AppBindingsMixin, LogOptionsMixin, AppStateMix
         self.setWindowTitle("Razorbeam Downloader")
         self.gb_downloads.setTitle("")
         self.gb_params.setTitle("")
-        self.setWindowIcon(QtGui.QIcon(str(ROOT / "assets" / "razorbeam.ico")))
+        self.setWindowIcon(QtGui.QIcon(str(RESOURCE_ROOT / "assets" / "razorbeam.ico")))
         self.to_dl = {}
         self.workers = {}
         self.index = 0
