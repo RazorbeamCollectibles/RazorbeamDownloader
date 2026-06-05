@@ -206,10 +206,10 @@ class AppStateMixin:
 
     def startup_file_text(self):
         if getattr(sys, "frozen", False):
-            command = f'start "" "{sys.executable}"'
+            command = f'start "" "{sys.executable}" --startup'
             working_dir = os.path.dirname(sys.executable)
         else:
-            command = f'start "" "{sys.executable}" "{ROOT / "app.py"}"'
+            command = f'start "" "{sys.executable}" "{ROOT / "app.py"}" --startup'
             working_dir = ROOT
         return f'@echo off\ncd /d "{working_dir}"\n{command}\n'
 
@@ -475,7 +475,10 @@ class AppStateMixin:
             default_window_size = [775, 675]
         default_width = max(640, int(default_window_size[0]))
         default_height = max(480, int(default_window_size[1]))
-        geo = self.config["general"].get("geometry") if self.cb_remember_window_position.isChecked() else None
+        startup_launch = "--startup" in sys.argv
+        geo = None
+        if not startup_launch and self.cb_remember_window_position.isChecked():
+            geo = self.config["general"].get("geometry")
         screens = QtWidgets.QApplication.screens()
         if geo and len(geo) == 4:
             saved_rect = QtCore.QRect(*geo)
