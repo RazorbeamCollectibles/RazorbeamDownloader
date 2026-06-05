@@ -5,10 +5,10 @@ yt-dlp, ffmpeg, and site-specific fallback logic behind one interface.
 
 ## Highlights
 
-- Queue URLs from the clipboard or manually
-- Download from many image, video, social, booru, and archive sites
-- Manage cookies, filenames, colors, logs, throttling, and batch behavior from the UI
-- Uses app-data dependency storage instead of bundling stale downloader engines
+- Auto-download via clipboard (you can disable it)
+- Extreme customizability (you can change the colors of every single UI element)
+- Extreme versatility (compatible with almost all social media sites)
+- All-in-one .exe for lazy people
 - It just werks™ xdd
 
 ## Interface
