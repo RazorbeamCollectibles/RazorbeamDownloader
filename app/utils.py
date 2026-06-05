@@ -1,0 +1,126 @@
+from pathlib import Path
+import os
+import sys
+
+from PySide6 import QtCore
+
+ROOT = Path(__file__).parent
+BIN_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "RazorbeamDownloader" / "dependencies"
+PY_DEPS_ROOT = BIN_DIR / "python"
+COOKIES_DIR = BIN_DIR / "cookies"
+_PY_DEPS_DIR = None
+
+
+def _is_complete_python_deps_dir(path):
+    required = (
+        Path("yt_dlp") / "__init__.py",
+        Path("yt_dlp") / "__main__.py",
+        Path("yt_dlp") / "version.py",
+        Path("gallery_dl") / "__init__.py",
+        Path("curl_cffi") / "__init__.py",
+        Path("requests") / "__init__.py",
+    )
+    return path.is_dir() and all((path / marker).is_file() for marker in required)
+
+
+def _select_python_deps_dir():
+    if PY_DEPS_ROOT.exists():
+        slots = [path for path in PY_DEPS_ROOT.iterdir() if _is_complete_python_deps_dir(path)]
+        if slots:
+            return max(slots, key=lambda path: path.stat().st_mtime)
+    return PY_DEPS_ROOT / "pending"
+
+
+def python_deps_dir():
+    global _PY_DEPS_DIR
+    if _PY_DEPS_DIR is None:
+        _PY_DEPS_DIR = _select_python_deps_dir()
+    return _PY_DEPS_DIR
+
+
+def reset_python_deps_dir_cache():
+    global _PY_DEPS_DIR
+    _PY_DEPS_DIR = None
+
+
+def ensure_python_deps_path():
+    deps_dir = python_deps_dir()
+    deps_path = str(deps_dir)
+    if deps_path in sys.path:
+        sys.path.remove(deps_path)
+    sys.path.insert(0, deps_path)
+    return deps_dir
+
+
+def reset_downloaded_dependency_modules():
+    prefixes = (
+        "Brotli",
+        "brotli",
+        "certifi",
+        "cffi",
+        "charset_normalizer",
+        "curl_cffi",
+        "gallery_dl",
+        "idna",
+        "mutagen",
+        "PIL",
+        "pycparser",
+        "Cryptodome",
+        "requests",
+        "urllib3",
+        "websockets",
+        "yt_dlp",
+        "yt_dlp_ejs",
+    )
+    for name in list(sys.modules):
+        if name in prefixes or name.startswith(tuple(prefix + "." for prefix in prefixes)):
+            sys.modules.pop(name, None)
+
+
+def load_toml(path):
+    import tomllib
+
+    with open(path, "rb") as file:
+        return tomllib.load(file)
+
+
+def save_toml(path, data):
+    import tomlkit
+
+    with open(path, "w", encoding="utf-8") as file:
+        file.write(tomlkit.dumps(data))
+
+
+class ItemRoles:
+    IdRole = QtCore.Qt.UserRole
+    LinkRole = QtCore.Qt.UserRole + 1
+    PathRole = QtCore.Qt.UserRole + 2
+    PresetRole = QtCore.Qt.UserRole + 3
+    ConfigRole = QtCore.Qt.UserRole + 4
+    SavedFilesRole = QtCore.Qt.UserRole + 5
+    SleepSecondsRole = QtCore.Qt.UserRole + 6
+    ConfigSignatureRole = QtCore.Qt.UserRole + 7
+    MissingFilesRole = QtCore.Qt.UserRole + 8
+    SavedFileIdentitiesRole = QtCore.Qt.UserRole + 9
+    HandoffTargetRole = QtCore.Qt.UserRole + 10
+    HaltedProgressRole = QtCore.Qt.UserRole + 11
+    CookieRetryAllowedRole = QtCore.Qt.UserRole + 12
+    CookiePromptedRole = QtCore.Qt.UserRole + 13
+    SortValueRole = QtCore.Qt.UserRole + 20
+
+
+def saved_file_identity(path):
+    try:
+        stat = Path(path).stat()
+        return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    except OSError:
+        return None
+
+
+class TreeColumn:
+    TITLE = 0
+    SIZE = 1
+    PROGRESS = 2
+    STATUS = 3
+    BATCH = 4
+    SPEED = 5

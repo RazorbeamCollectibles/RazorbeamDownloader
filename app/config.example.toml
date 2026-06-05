@@ -1,0 +1,78 @@
+[general]
+current_preset = 0
+path = ""
+global_args = ""
+update_ytdlp = true
+autostart = false
+extract_clipboard_urls = false
+shutdown_after = false
+geometry = []
+default_window_size = [775, 675]
+remember_window_position = false
+always_ontop = false
+cookies = "None"
+filename_format = 3
+date_format = 0
+col_widths = []
+4chan_only_filename = false
+use_today_date = true
+pull_cookies_on_launch = false
+last_browser_dir = ""
+utc_filenames_only = false
+4chan_remember_download_option = false
+4chan_remembered_download_option = ""
+4chan_utc_filenames = false
+4chan_print_date = false
+booru_md5_filename = true
+booru_utc_filenames = false
+booru_print_date = false
+booru_download_option = ""
+font_size_mode = 0
+col_ratios = [0.448, 0.110, 0.215, 0.072, 0.155]
+run_on_startup = false
+site_blacklist = []
+sponsorblock_disabled = false
+sponsorblock_chapters = true
+sponsorblock_remove = false
+sponsorblock_mode = "chapters"
+sponsorblock_categories = ["sponsor", "selfpromo", "interaction", "intro", "outro", "preview", "poi_highlight", "music_offtopic"]
+youtube_thumbnail_option = "community"
+default_sleep_seconds = 1
+
+[presets]
+best = "-f bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
+mp4 = "-f bv*[vcodec^=avc]+ba[ext=m4a]/b"
+mp3 = "--extract-audio --audio-format mp3 --audio-quality 0"
+
+[colors.ui]
+window_background = "#202020"
+input_background = "#151515"
+panel_background = "#1e1e1e"
+panel_hover = "#2a2a2a"
+border = "#303030"
+strong_border = "#404040"
+text = "#ffffff"
+accent = "#6802a7"
+progress = "#911bff"
+success = "#00ff00"
+error = "#ff0000"
+warning = "#ffff00"
+restricted_text = "#b5bd68"
+dialog_background = "#1e1e2e"
+dialog_panel = "#313244"
+dialog_border = "#45475a"
+dialog_text = "#cdd6f4"
+dialog_muted_text = "#a6adc8"
+dialog_accent = "#7b42ff"
+dialog_accent_hover = "#925cff"
+
+[colors.log]
+date = "#ffffff"
+time = "#adadad"
+metadata = "#636363"
+text = "#8200f0"
+link = "#4754ff"
+search_highlight = "#ef0fff"
+error = "#ff0000"
+alert = "#ffaa00"
+success = "#00e52b"

@@ -1,0 +1,387 @@
+from __future__ import annotations
+
+import logging
+import os
+import re
+
+from PySide6 import QtCore, QtWidgets
+
+from app_workers import dependency_worker_cls, download_worker_cls
+from color_theme import (
+    apply_application_theme,
+    halted_progress_bar_stylesheet,
+    progress_bar_stylesheet,
+    search_bar_stylesheet,
+    splitter_stylesheet,
+    ui_color,
+)
+from download_scheduler import can_start as scheduler_can_start
+from ui.option_widgets import CursorTooltipFilter
+from utils import ItemRoles, TreeColumn, saved_file_identity
+
+logger = logging.getLogger(__name__)
+
+
+class AppRuntimeMixin:
+    def finish_startup_after_first_paint(self):
+        # Explicitly apply stays on top after show to be 100% certain Windows honors it.
+        self.toggle_ontop(self.cb_ontop.isChecked())
+        QtCore.QTimer.singleShot(250, self.restore_window_controls)
+        self.tw.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tw.customContextMenuRequested.connect(self.open_menu)
+        self.tw.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.tw.setDragEnabled(True)
+        self.tw.setDragDropMode(QtWidgets.QAbstractItemView.DragDropMode.DragOnly)
+        self.tw.itemDoubleClicked.connect(self.on_item_double_clicked)
+
+        self.clipboard = QtWidgets.QApplication.clipboard()
+        self.clipboard_timer = QtCore.QTimer(self)
+        self.clipboard_timer.setSingleShot(True)
+        self.clipboard_timer.timeout.connect(self.process_clipboard_change)
+        self.clipboard.dataChanged.connect(self.on_clipboard_changed)
+        self.te_link.textChanged.connect(self.on_te_link_changed)
+
+        self._last_clipboard_url = None
+        self._ignore_next_clipboard_change = False
+        self.saved_file_reconcile_timer = QtCore.QTimer(self)
+        self.saved_file_reconcile_timer.setInterval(1500)
+        self.saved_file_reconcile_timer.timeout.connect(self.reconcile_saved_file_statuses)
+        self.saved_file_reconcile_timer.start()
+        if (
+            self.config["general"].get("extract_clipboard_urls", False)
+            and self.cb_autostart.isChecked()
+        ):
+            QtCore.QTimer.singleShot(0, self.process_clipboard_change)
+        QtCore.QTimer.singleShot(100, self.reconcile_startup_shortcut_after_first_paint)
+        QtCore.QTimer.singleShot(150, lambda: self.start_dependency_worker(update_ytdlp=False))
+
+    def create_download_worker(self, item, config, link, path, preset):
+        return download_worker_cls()(item, config, link, path, preset)
+
+    def connect_worker_signals(self, worker):
+        if getattr(worker, "_rb_signals_connected", False):
+            return
+        worker.signals.finished.connect(self.on_worker_finished)
+        worker.signals.progress.connect(self.on_dl_progress)
+        worker.signals.private_instagram.connect(self.handle_private_instagram)
+        worker.signals.cookies_required.connect(self.handle_cookies_required)
+        worker._rb_signals_connected = True
+
+    def active_worker_links(self):
+        links = []
+        for worker in self.workers.values():
+            link = getattr(worker, "link", None)
+            if link:
+                links.append(link)
+        return links
+
+    def can_start_worker_now(self, worker):
+        return scheduler_can_start(getattr(worker, "link", ""), self.active_worker_links())
+
+    def start_worker_now(self, idx, worker):
+        self.to_dl.pop(idx, None)
+        self.workers[idx] = worker
+        self.connect_worker_signals(worker)
+        self.pb_download.setEnabled(True)
+        self.thread_pool.start(worker)
+
+    def schedule_pending_downloads(self):
+        started = 0
+        made_progress = True
+        while made_progress:
+            made_progress = False
+            for idx, worker in list(self.to_dl.items()):
+                if not self.can_start_worker_now(worker):
+                    continue
+                self.start_worker_now(idx, worker)
+                started += 1
+                made_progress = True
+                break
+        return started
+
+    def queue_worker(self, idx, worker, autostart=False):
+        self.to_dl[idx] = worker
+        if autostart and self.dependencies_ready:
+            self.schedule_pending_downloads()
+
+    def start_dependency_worker(self, update_ytdlp: bool):
+        try:
+            if getattr(self, "dep_worker", None) and self.dep_worker.isRunning():
+                logger.warning("Dependency check or update already in progress. Please wait.")
+                return False
+        except RuntimeError:
+            pass
+
+        DepWorker = dependency_worker_cls()
+        self.dep_worker = DepWorker(update_ytdlp)
+        self.dep_worker.finished.connect(self.on_dep_finished)
+        self.dep_worker.progress.connect(self.on_dep_progress)
+        self.dep_worker.start()
+        return True
+
+    def install_cursor_tooltip(self, widget, text):
+        widget.setToolTip("")
+        if isinstance(widget, (QtWidgets.QLabel, QtWidgets.QCheckBox, QtWidgets.QComboBox, QtWidgets.QPushButton)):
+            existing_style = widget.styleSheet().strip()
+            dotted_style = f"border-bottom: 1px dotted {ui_color('border')}; padding-bottom: 1px;"
+            if "border-bottom" not in existing_style:
+                widget.setStyleSheet(f"{existing_style}; {dotted_style}".strip("; "))
+            widget.setProperty("rbTooltipUnderline", True)
+        widget.setMouseTracking(True)
+        widget.setAttribute(QtCore.Qt.WidgetAttribute.WA_Hover, True)
+        tooltip_filter = CursorTooltipFilter(text, widget)
+        widget.installEventFilter(tooltip_filter)
+        if not hasattr(self, "_cursor_tooltip_filters"):
+            self._cursor_tooltip_filters = []
+        self._cursor_tooltip_filters.append(tooltip_filter)
+
+    def apply_color_theme(self):
+        apply_application_theme()
+        for widget in self.findChildren(QtWidgets.QWidget):
+            apply_theme = getattr(widget, "apply_theme", None)
+            if callable(apply_theme):
+                apply_theme()
+            if widget.property("rbTooltipUnderline"):
+                style = re.sub(
+                    r"border-bottom:\s*1px dotted\s+#[0-9a-fA-F]{6}",
+                    f"border-bottom: 1px dotted {ui_color('border')}",
+                    widget.styleSheet(),
+                )
+                widget.setStyleSheet(style)
+        if hasattr(self, "main_splitter"):
+            self.main_splitter.setStyleSheet(splitter_stylesheet())
+        if hasattr(self, "log_search_bar"):
+            self.log_search_bar.setStyleSheet(search_bar_stylesheet())
+        if hasattr(self, "tw"):
+            for row in range(self.tw.topLevelItemCount()):
+                progress = self.tw.itemWidget(self.tw.topLevelItem(row), TreeColumn.PROGRESS)
+                if progress is not None:
+                    item = self.tw.topLevelItem(row)
+                    progress.setStyleSheet(
+                        halted_progress_bar_stylesheet()
+                        if item.data(0, ItemRoles.HaltedProgressRole)
+                        else progress_bar_stylesheet()
+                    )
+        if hasattr(self, "_cursor_tooltip_filters"):
+            for tooltip_filter in self._cursor_tooltip_filters:
+                if tooltip_filter.popup is not None:
+                    tooltip_filter.popup.deleteLater()
+                    tooltip_filter.popup = None
+        if hasattr(self, "update_log_highlights"):
+            self.update_log_highlights()
+        if hasattr(self, "log_handler") and hasattr(self, "log_widget"):
+            self.log_handler.rerender(self.log_widget)
+
+    def eventFilter(self, watched, event):
+        if watched is self.tabs.tabBar() and event.type() == QtCore.QEvent.Type.MouseButtonPress:
+            if not self.isMaximized() and not self.isFullScreen():
+                self._tab_switch_geometry = (self.pos(), self.size())
+                self.setMinimumSize(self.size())
+                self.setMaximumSize(self.size())
+                self._tab_switch_size_locked = True
+        if watched is self.tw.viewport() and event.type() == QtCore.QEvent.Type.Resize:
+            QtCore.QTimer.singleShot(0, self.apply_column_ratios)
+        return super().eventFilter(watched, event)
+
+    def normalized_column_ratios(self, values):
+        if not values or len(values) != self.tw.columnCount():
+            values = [0.448, 0.110, 0.215, 0.072, 0.155]
+        values = [max(0.01, float(value)) for value in values]
+        if len(values) == 5 and max(values) - min(values) < 0.02:
+            values = [0.448, 0.110, 0.215, 0.072, 0.155]
+        total = sum(values) or 1.0
+        return [value / total for value in values]
+
+    def current_column_ratios(self):
+        widths = [max(1, self.tw.columnWidth(i)) for i in range(self.tw.columnCount())]
+        return self.normalized_column_ratios(widths)
+
+    def on_tree_column_resized(self, logical_index, old_size, new_size):
+        if self._applying_column_ratios:
+            return
+        self._column_ratios = self.current_column_ratios()
+
+    def sort_downloads_by_column(self, column):
+        previous_column = getattr(self, "_download_sort_column", None)
+        previous_order = getattr(self, "_download_sort_order", QtCore.Qt.SortOrder.DescendingOrder)
+        if previous_column != column:
+            order = (
+                QtCore.Qt.SortOrder.AscendingOrder
+                if column == TreeColumn.TITLE
+                else QtCore.Qt.SortOrder.DescendingOrder
+            )
+        else:
+            order = (
+                QtCore.Qt.SortOrder.DescendingOrder
+                if previous_order == QtCore.Qt.SortOrder.AscendingOrder
+                else QtCore.Qt.SortOrder.AscendingOrder
+            )
+        self._download_sort_column = column
+        self._download_sort_order = order
+        self.tw.sortItems(column, order)
+        self.queue_repin_handoff_rows()
+
+    def queue_repin_handoff_rows(self):
+        if getattr(self, "_handoff_repin_queued", False):
+            return
+        self._handoff_repin_queued = True
+        QtCore.QTimer.singleShot(0, self._repin_handoff_rows)
+
+    def _repin_handoff_rows(self):
+        self._handoff_repin_queued = False
+        handoff_rows = []
+        for row in range(self.tw.topLevelItemCount()):
+            item = self.tw.topLevelItem(row)
+            source_id = item.data(0, ItemRoles.IdRole)
+            target_id = item.data(0, ItemRoles.HandoffTargetRole)
+            if source_id is None or target_id is None or source_id == target_id:
+                continue
+            handoff_rows.append((source_id, target_id))
+        for source_id, target_id in sorted(handoff_rows):
+            self._move_handoff_row_above_target(source_id, target_id)
+
+    def queue_handoff_row_move(self, item, target_id):
+        source_id = item.data(0, ItemRoles.IdRole)
+        if source_id is None or target_id is None or source_id == target_id:
+            return
+        if not hasattr(self, "_pending_handoff_row_moves"):
+            self._pending_handoff_row_moves = set()
+        move = (source_id, target_id)
+        if move in self._pending_handoff_row_moves:
+            return
+        self._pending_handoff_row_moves.add(move)
+        QtCore.QTimer.singleShot(0, lambda: self._move_handoff_row_above_target(*move))
+
+    def _move_handoff_row_above_target(self, source_id, target_id):
+        if hasattr(self, "_pending_handoff_row_moves"):
+            self._pending_handoff_row_moves.discard((source_id, target_id))
+        item = next(
+            (
+                self.tw.topLevelItem(row)
+                for row in range(self.tw.topLevelItemCount())
+                if self.tw.topLevelItem(row).data(0, ItemRoles.IdRole) == source_id
+            ),
+            None,
+        )
+        target = next(
+            (
+                self.tw.topLevelItem(row)
+                for row in range(self.tw.topLevelItemCount())
+                if self.tw.topLevelItem(row).data(0, ItemRoles.IdRole) == target_id
+            ),
+            None,
+        )
+        if item is None or target is None or target is item:
+            return
+        progress = self.tw.itemWidget(item, TreeColumn.PROGRESS)
+        progress_value = progress.value() if progress is not None else 0
+        progress_style = progress.styleSheet() if progress is not None else progress_bar_stylesheet()
+        source_row = self.tw.indexOfTopLevelItem(item)
+        target_row = self.tw.indexOfTopLevelItem(target)
+        if source_row < 0 or target_row < 0 or source_row == target_row - 1:
+            return
+        if progress is not None:
+            self.tw.removeItemWidget(item, TreeColumn.PROGRESS)
+            progress.deleteLater()
+        taken = self.tw.takeTopLevelItem(source_row)
+        if source_row < target_row:
+            target_row -= 1
+        self.tw.insertTopLevelItem(target_row, taken)
+        replacement = QtWidgets.QProgressBar()
+        replacement.setTextVisible(False)
+        replacement.setValue(progress_value)
+        replacement.setStyleSheet(progress_style)
+        self.tw.setItemWidget(taken, TreeColumn.PROGRESS, replacement)
+
+    def apply_column_ratios(self):
+        if not self._column_ratios:
+            return
+        total_width = self.tw.viewport().width()
+        if total_width <= 0:
+            return
+        widths = [max(1, round(total_width * ratio)) for ratio in self._column_ratios]
+        drift = total_width - sum(widths)
+        widths[-1] = max(1, widths[-1] + drift)
+        self._applying_column_ratios = True
+        try:
+            for col, width in enumerate(widths):
+                self.tw.setColumnWidth(col, width)
+        finally:
+            self._applying_column_ratios = False
+
+    def reset_column_ratios(self, logical_index=None):
+        self._column_ratios = self.normalized_column_ratios(None)
+        self.apply_column_ratios()
+
+    def reconcile_saved_file_statuses(self):
+        for row in range(self.tw.topLevelItemCount()):
+            item = self.tw.topLevelItem(row)
+            saved_files = item.data(0, ItemRoles.SavedFilesRole) or []
+            if isinstance(saved_files, str):
+                saved_files = [saved_files]
+            if not saved_files:
+                continue
+            identities = item.data(0, ItemRoles.SavedFileIdentitiesRole) or {}
+            if not identities:
+                identities = {str(path): saved_file_identity(path) for path in saved_files}
+                item.setData(0, ItemRoles.SavedFileIdentitiesRole, identities)
+            missing_files = {
+                str(path) for path in saved_files
+                if saved_file_identity(path) != identities.get(str(path))
+            }
+            previous_missing = set(item.data(0, ItemRoles.MissingFilesRole) or [])
+            status = item.text(TreeColumn.STATUS)
+            download_id = item.data(0, ItemRoles.IdRole)
+            for path in sorted(missing_files - previous_missing):
+                logger.info(f"Download ({download_id}) ({os.path.basename(path)}) no longer in output folder. Did you move/delete it?")
+            for path in sorted(previous_missing - missing_files):
+                logger.info(f"Download ({download_id}) ({os.path.basename(path)}) restored to output folder.")
+            item.setData(0, ItemRoles.MissingFilesRole, sorted(missing_files))
+            if missing_files and status in ("\u2705", "Finished"):
+                item.setText(TreeColumn.STATUS, "\u2753")
+            elif not missing_files and status == "\u2753":
+                item.setText(TreeColumn.STATUS, "\u2705")
+
+    def update_tab_action_buttons(self, index=None):
+        if self._tab_switch_geometry:
+            old_pos, old_size = self._tab_switch_geometry
+        else:
+            old_size = self.size()
+            old_pos = self.pos()
+        current_tab = self.tabs.tabText(self.tabs.currentIndex())
+        show_download_actions = current_tab == "Downloads"
+        show_log_actions = current_tab == "Log"
+
+        def set_action_visible(button, visible):
+            button.setVisible(visible)
+            visible_minimum = button.property("rbVisibleMinimumWidth") or 0
+            visible_maximum = button.property("rbVisibleMaximumWidth") or 16777215
+            button.setMinimumWidth(visible_minimum if visible else 0)
+            button.setMaximumWidth(visible_maximum if visible else 0)
+
+        set_action_visible(self.pb_clear_downloads, show_download_actions)
+        set_action_visible(self.pb_download, show_download_actions)
+        set_action_visible(self.pb_print_log, show_log_actions)
+        set_action_visible(self.pb_copy_log, show_log_actions)
+        self.horizontalLayout_2.invalidate()
+        self.setMinimumSize(0, 0)
+
+        def restore_tab_switch_geometry():
+            if self.isMaximized() or self.isFullScreen():
+                return
+            if self.size() != old_size:
+                self.resize(old_size)
+                self.move(old_pos)
+            if self._tab_switch_size_locked:
+                self.setMinimumSize(0, 0)
+                self.setMaximumSize(16777215, 16777215)
+                self._tab_switch_size_locked = False
+            self._tab_switch_geometry = None
+
+        QtCore.QTimer.singleShot(0, restore_tab_switch_geometry)
+        QtCore.QTimer.singleShot(50, restore_tab_switch_geometry)
+
+    def set_initial_splitter_sizes(self):
+        total = max(1, self.main_splitter.height())
+        top = max(150, min(total // 3, 230))
+        self.main_splitter.setSizes([top, max(200, total - top)])

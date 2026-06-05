@@ -1,0 +1,47 @@
+import subprocess
+import threading
+
+
+class ProcessTracker:
+    def __init__(self):
+        self._active_process = None
+        self._lock = threading.Lock()
+
+    def set(self, process) -> None:
+        with self._lock:
+            self._active_process = process
+
+    def clear(self, process) -> None:
+        with self._lock:
+            if self._active_process is process:
+                self._active_process = None
+
+    def current(self):
+        with self._lock:
+            return self._active_process
+
+    def terminate(self) -> None:
+        process = self.current()
+        if process is None:
+            return
+        try:
+            if process.poll() is None:
+                process.kill()
+        except Exception:
+            pass
+
+    def run(self, args, should_cancel, cancellation_exception_factory, **kwargs):
+        process = subprocess.Popen(args, **kwargs)
+        self.set(process)
+        try:
+            while True:
+                try:
+                    stdout, stderr = process.communicate(timeout=0.2)
+                    return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+                except subprocess.TimeoutExpired:
+                    if should_cancel():
+                        self.terminate()
+                        process.communicate()
+                        raise cancellation_exception_factory()
+        finally:
+            self.clear(process)

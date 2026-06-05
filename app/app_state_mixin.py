@@ -1,0 +1,602 @@
+from __future__ import annotations
+
+import logging
+import os
+import re
+import sys
+
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from color_theme import halted_progress_bar_stylesheet, progress_bar_stylesheet, reset_colors, sync_active_colors, ui_color
+from color_schemes import ColorSchemesDialog, ensure_default_scheme
+from sponsorblock import DEFAULT_CATEGORIES as SPONSORBLOCK_DEFAULT_CATEGORIES
+from utils import COOKIES_DIR, ROOT, ItemRoles, TreeColumn, ensure_python_deps_path, load_toml, save_toml, saved_file_identity
+
+logger = logging.getLogger(__name__)
+
+
+class CookieTesterSignals(QtCore.QObject):
+    completed = QtCore.Signal(bool)
+
+
+class AppStateMixin:
+    def toggle_ontop(self, checked):
+        self.setEnabled(True)
+        if sys.platform.startswith("win"):
+            try:
+                import ctypes
+                from ctypes import wintypes
+                hwnd_topmost = -1
+                hwnd_notopmost = -2
+                swp_nosize = 0x0001
+                swp_nomove = 0x0002
+                swp_noactivate = 0x0010
+                swp_showwindow = 0x0040
+                set_window_pos = ctypes.windll.user32.SetWindowPos
+                set_window_pos.argtypes = [
+                    wintypes.HWND,
+                    wintypes.HWND,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_uint,
+                ]
+                set_window_pos.restype = wintypes.BOOL
+                flags = swp_nomove | swp_nosize | swp_showwindow
+                if not checked:
+                    flags |= swp_noactivate
+                ok = set_window_pos(
+                    int(self.winId()),
+                    hwnd_topmost if checked else hwnd_notopmost,
+                    0,
+                    0,
+                    0,
+                    0,
+                    flags,
+                )
+                if not ok:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                if checked:
+                    self.show()
+                    self.raise_()
+                    self.activateWindow()
+                return
+            except Exception as e:
+                logger.warning(f"Native always-on-top toggle failed: {e}")
+        self.setWindowFlag(QtCore.Qt.WindowType.WindowStaysOnTopHint, checked)
+        self.show()
+        if checked:
+            self.raise_()
+            self.activateWindow()
+
+    def restore_window_controls(self):
+        self.setEnabled(True)
+        self.toggle_ontop(self.cb_ontop.isChecked())
+
+    def save_config(self):
+        self.config["general"]["current_preset"] = self.dd_preset.currentIndex()
+        self.config["general"]["path"] = self.le_path.text()
+        self.config["general"]["autostart"] = self.cb_autostart.isChecked()
+        self.config["general"]["extract_clipboard_urls"] = self.cb_extract_clipboard_urls.isChecked()
+        self.config["general"]["shutdown_after"] = self.cb_shutdown.isChecked()
+        self.config["general"]["run_on_startup"] = self.cb_run_on_startup.isChecked()
+        remember_window_position = self.cb_remember_window_position.isChecked()
+        self.config["general"]["remember_window_position"] = remember_window_position
+        if remember_window_position:
+            rect = self.geometry()
+            self.config["general"]["geometry"] = [rect.x(), rect.y(), rect.width(), rect.height()]
+        else:
+            self.config["general"]["geometry"] = []
+        self.config["general"]["always_ontop"] = self.cb_ontop.isChecked()
+        self.config["general"]["font_size_mode"] = self.dd_font_size.currentIndex()
+        self.config["general"]["default_sleep_seconds"] = self.sb_default_sleep.value()
+        self.config["general"]["utc_filenames_only"] = self.cb_utc_filename.isChecked()
+        self.config["general"]["4chan_only_filename"] = self.cb_4chan_filename.isChecked()
+        self.config["general"]["4chan_utc_filenames"] = self.cb_4chan_utc_filename.isChecked()
+        self.config["general"]["4chan_print_date"] = self.cb_4chan_print_date.isChecked()
+        self.config["general"]["4chan_remember_download_option"] = self.config["general"].get("4chan_remember_download_option", False)
+        self.config["general"]["4chan_remembered_download_option"] = self.config["general"].get("4chan_remembered_download_option", "")
+        self.config["general"]["booru_md5_filename"] = self.cb_booru_md5_filename.isChecked()
+        self.config["general"]["booru_utc_filenames"] = self.cb_booru_utc_filename.isChecked()
+        self.config["general"]["booru_print_date"] = self.cb_booru_print_date.isChecked()
+        self.config["general"]["booru_download_option"] = self.dd_booru_download_option.currentData() or ""
+        self.config["general"]["pull_cookies_on_launch"] = self.cb_pull_cookies.isChecked()
+        self.config["general"]["use_today_date"] = self.rb_today.isChecked()
+        self.config["general"]["youtube_thumbnail_option"] = self.dd_youtube_thumbnail.currentData() or "uploader"
+        sponsor_mode = self.dd_sponsorblock.currentData() or "disabled"
+        self.config["general"]["sponsorblock_mode"] = sponsor_mode
+        self.config["general"]["sponsorblock_disabled"] = sponsor_mode == "disabled"
+        self.config["general"]["sponsorblock_chapters"] = sponsor_mode == "chapters"
+        self.config["general"]["sponsorblock_remove"] = sponsor_mode == "remove"
+        self.config["general"]["sponsorblock_categories"] = self.selected_sponsorblock_categories()
+        self.config["general"]["cookies"] = self.dd_cookies.currentText()
+        self.config["general"]["filename_format"] = self.dd_filename.currentIndex()
+        self.config["general"]["date_format"] = self.dd_date.currentIndex()
+        self.config["general"]["col_ratios"] = self.current_column_ratios()
+        self.config["general"]["last_browser_dir"] = self.last_browser_dir
+        save_toml(ROOT / "config.toml", self.config)
+
+    def update_color_controls(self):
+        for section, controls in self.color_controls.items():
+            for key, control in controls.items():
+                control.set_color(self.config["colors"][section][key], emit=False)
+
+    def on_color_changed(self, section, key, value):
+        self.config["colors"][section][key] = value
+        sync_active_colors(self.config)
+        self.apply_color_theme()
+        save_toml(ROOT / "config.toml", self.config)
+
+    def reset_color_section(self, section=None):
+        reset_colors(self.config, section)
+        self.update_color_controls()
+        self.apply_color_theme()
+        save_toml(ROOT / "config.toml", self.config)
+
+    def open_color_schemes_dialog(self):
+        ColorSchemesDialog(self).exec()
+
+    def force_quit(self):
+        workers_stopped = True
+        try:
+            workers_stopped = self._stop_active_downloads_for_shutdown()
+            self.save_config()
+        finally:
+            if workers_stopped:
+                QtWidgets.QApplication.quit()
+            else:
+                logger.error("Download workers did not release during forced shutdown. Terminating process.")
+                os._exit(0)
+
+    def _stop_active_downloads_for_shutdown(self):
+        workers = list(getattr(self, "workers", {}).values()) + list(getattr(self, "to_dl", {}).values())
+        workers = list(dict.fromkeys(workers))
+        for worker in workers:
+            try:
+                worker.stop()
+            except Exception:
+                logger.exception("Failed to stop download worker during shutdown")
+        thread_pool = getattr(self, "thread_pool", None)
+        if thread_pool is not None:
+            stopped = thread_pool.waitForDone(5000)
+        else:
+            stopped = True
+        for worker in workers:
+            try:
+                worker._cleanup_partial_files()
+            except Exception:
+                logger.exception("Failed to clean partial download during shutdown")
+        return stopped
+
+    def on_font_size_changed(self, index):
+        self.config["general"]["font_size_mode"] = index
+        self.apply_font_size(index)
+        self.reset_last_clipboard()
+
+    def apply_font_size(self, index):
+        offsets = {0: 0, 1: 2, 2: 4, 3: 10}
+        font = QtGui.QFont(self.centralwidget.font())
+        font.setPointSize(max(6, self.base_app_font_size + offsets.get(index, 0)))
+        app = QtWidgets.QApplication.instance()
+        if app is not None:
+            app.setFont(font)
+        self.setFont(font)
+        self.centralwidget.setFont(font)
+        for widget in self.findChildren(QtWidgets.QWidget):
+            if widget is self.log_widget or self.log_widget.isAncestorOf(widget):
+                continue
+            widget.setFont(font)
+        self.log_widget.setFont(QtGui.QFont("Consolas", self.log_font_size))
+        QtCore.QTimer.singleShot(0, self.apply_column_ratios)
+
+    def startup_file_path(self):
+        appdata = os.environ.get("APPDATA")
+        if not appdata:
+            return None
+        return os.path.join(
+            appdata,
+            "Microsoft",
+            "Windows",
+            "Start Menu",
+            "Programs",
+            "Startup",
+            "Razorbeam Downloader.cmd",
+        )
+
+    def startup_file_text(self):
+        if getattr(sys, "frozen", False):
+            command = f'start "" "{sys.executable}"'
+        else:
+            command = f'start "" "{sys.executable}" "{ROOT / "app.py"}"'
+        return f'@echo off\ncd /d "{ROOT}"\n{command}\n'
+
+    def set_run_on_startup(self, enabled):
+        path = self.startup_file_path()
+        if not path:
+            raise OSError("APPDATA is unavailable")
+        if enabled:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8", newline="\r\n") as file:
+                file.write(self.startup_file_text())
+        elif os.path.exists(path):
+            os.remove(path)
+
+    def is_run_on_startup_enabled(self):
+        path = self.startup_file_path()
+        return bool(path and os.path.exists(path))
+
+    def reconcile_startup_shortcut_after_first_paint(self):
+        requested = self.startup_run_on_startup_requested
+        if not requested:
+            return
+        if self.is_run_on_startup_enabled():
+            return
+        try:
+            self.set_run_on_startup(True)
+        except Exception as e:
+            logger.error(f"Could not enable startup setting from config: {e}")
+            self.config["general"]["run_on_startup"] = False
+            self.cb_run_on_startup.blockSignals(True)
+            self.cb_run_on_startup.setChecked(False)
+            self.cb_run_on_startup.blockSignals(False)
+
+    def on_run_on_startup_toggled(self, checked):
+        try:
+            self.set_run_on_startup(checked)
+        except Exception as e:
+            logger.error(f"Could not update startup setting: {e}")
+            self.cb_run_on_startup.blockSignals(True)
+            self.cb_run_on_startup.setChecked(not checked)
+            self.cb_run_on_startup.blockSignals(False)
+            return
+        self.config["general"]["run_on_startup"] = checked
+        self.reset_last_clipboard()
+        logger.info(f"Run program on startup {'enabled' if checked else 'disabled'}.")
+
+    def site_blacklist(self):
+        values = self.config["general"].get("site_blacklist", [])
+        if not isinstance(values, list):
+            values = []
+        return [str(value).strip() for value in values if str(value).strip()]
+
+    def blacklisted_pattern_for(self, link):
+        lowered = link.lower()
+        try:
+            from urllib.parse import urlparse
+            parsed = urlparse(link)
+            host = parsed.netloc.lower().split(":", 1)[0].removeprefix("www.")
+            path = parsed.path.lower()
+            if (
+                host.startswith("maps.google.")
+                or (host.startswith("google.") and path.startswith("/maps"))
+                or host == "maps.app.goo.gl"
+                or (host == "goo.gl" and path.startswith("/maps"))
+            ):
+                return "Google Maps"
+        except Exception:
+            if any(pattern in lowered for pattern in ("maps.google.", "google.com/maps", "goo.gl/maps")):
+                return "Google Maps"
+        for pattern in self.site_blacklist():
+            if pattern.lower() in lowered:
+                return pattern
+        return None
+
+    def is_blacklisted_url(self, link):
+        pattern = self.blacklisted_pattern_for(link)
+        if not pattern:
+            return False
+        logger.info(f"Blocked blacklisted URL ({pattern}): {link}")
+        return True
+
+    def open_site_blacklist_dialog(self):
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle("Site blacklist")
+        dialog.resize(620, 420)
+        layout = QtWidgets.QVBoxLayout(dialog)
+        editor = QtWidgets.QPlainTextEdit(dialog)
+        editor.setPlainText("\n".join(self.site_blacklist()))
+        editor.setPlaceholderText("One URL or domain per line")
+        layout.addWidget(editor)
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Save
+            | QtWidgets.QDialogButtonBox.StandardButton.Cancel
+        )
+        layout.addWidget(buttons)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+
+        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+
+        seen = set()
+        cleaned = []
+        for line in editor.toPlainText().splitlines():
+            value = line.strip()
+            key = value.lower()
+            if value and key not in seen:
+                cleaned.append(value)
+                seen.add(key)
+        self.config["general"]["site_blacklist"] = cleaned
+        save_toml(ROOT / "config.toml", self.config)
+        self.reset_last_clipboard()
+        logger.info(f"Site blacklist updated: {len(cleaned)} entr{'y' if len(cleaned) == 1 else 'ies'}.")
+
+    def test_cookie(self, browser, announce_ready=False, on_success=None, on_failure=None):
+        self.lbl_cookie_status.setText("")
+        if browser == "None":
+            if announce_ready:
+                self.log_ready()
+            return
+
+        class CookieTester(QtCore.QRunnable):
+            def __init__(self, browser_name, label, should_announce_ready):
+                super().__init__()
+                self.browser_name = browser_name
+                self.label = label
+                self.should_announce_ready = should_announce_ready
+                self.signals = CookieTesterSignals()
+
+            def run(self):
+                ensure_python_deps_path()
+                from yt_dlp.cookies import extract_cookies_from_browser
+                success = False
+                try:
+                    COOKIES_DIR.mkdir(parents=True, exist_ok=True)
+                    cookie_path = COOKIES_DIR / f"{self.browser_name}.txt"
+                    cookie_jar = extract_cookies_from_browser(self.browser_name)
+                    cookie_jar.save(str(cookie_path), ignore_discard=True, ignore_expires=True)
+                    QtCore.QMetaObject.invokeMethod(self.label, "setText", QtCore.Qt.ConnectionType.QueuedConnection, QtCore.Q_ARG(str, "✔"))
+                    QtCore.QMetaObject.invokeMethod(self.label, "setStyleSheet", QtCore.Qt.ConnectionType.QueuedConnection, QtCore.Q_ARG(str, f"color: {ui_color('success')};"))
+                    logger.info(f"Successfully extracted cookies from {self.browser_name} to {cookie_path}")
+                    if self.should_announce_ready:
+                        logger.info("Razorbeam Downloader is ready for use.")
+                    success = True
+                except Exception as e:
+                    logger.error(f"Cookie extraction failed for {self.browser_name}: {e}")
+                    QtCore.QMetaObject.invokeMethod(self.label, "setText", QtCore.Qt.ConnectionType.QueuedConnection, QtCore.Q_ARG(str, "Extraction failed! Check log."))
+                    QtCore.QMetaObject.invokeMethod(self.label, "setStyleSheet", QtCore.Qt.ConnectionType.QueuedConnection, QtCore.Q_ARG(str, f"color: {ui_color('error')};"))
+                    if self.should_announce_ready:
+                        logger.info("Razorbeam Downloader is ready for use.")
+                self.signals.completed.emit(success)
+
+        self.lbl_cookie_status.setText("Testing ⏳...")
+        self.lbl_cookie_status.setStyleSheet(f"color: {ui_color('warning')};")
+        tester = CookieTester(browser, self.lbl_cookie_status, announce_ready)
+        if not hasattr(self, "_cookie_testers"):
+            self._cookie_testers = []
+        self._cookie_testers.append(tester)
+
+        def on_completed(success):
+            if tester in self._cookie_testers:
+                self._cookie_testers.remove(tester)
+            if success and on_success is not None:
+                on_success()
+            elif not success and on_failure is not None:
+                on_failure()
+
+        tester.signals.completed.connect(on_completed)
+        self.thread_pool.start(tester)
+
+    def log_ready(self):
+        if not self.ready_logged:
+            self.ready_logged = True
+            logger.info("Razorbeam Downloader is ready for use.")
+
+    def load_config(self):
+        config_path = ROOT / "config.toml"
+        template_path = ROOT / "config.example.toml"
+
+        try:
+            if not config_path.exists():
+                self.config = load_toml(template_path)
+                save_toml(config_path, self.config)
+            self.config = load_toml(config_path)
+        except Exception:
+            QtWidgets.QMessageBox.critical(
+                self,
+                "Application Message",
+                "Config file error.",
+            )
+            logger.error("Config file error.", exc_info=True)
+            QtWidgets.QApplication.exit()
+
+        update_ytdlp = self.config["general"].get("update_ytdlp")
+        self.config["general"]["update_ytdlp"] = False if update_ytdlp is None else update_ytdlp
+        sync_active_colors(self.config)
+        ensure_default_scheme()
+        self.update_color_controls()
+        self.apply_color_theme()
+
+        self.cb_autostart.setChecked(self.config["general"].get("autostart", False))
+        self.cb_extract_clipboard_urls.setChecked(self.config["general"].get("extract_clipboard_urls", False))
+        self.cb_shutdown.setChecked(self.config["general"].get("shutdown_after", False))
+        run_on_startup = self.config["general"].get("run_on_startup", False)
+        self.startup_run_on_startup_requested = run_on_startup
+        self.cb_run_on_startup.setChecked(run_on_startup)
+
+        self.dd_preset.addItems(self.config["presets"].keys())
+        self.dd_preset.setCurrentIndex(self.config["general"].get("current_preset", 0))
+
+        self.cb_ontop.setChecked(self.config["general"].get("always_ontop", False))
+        self.cb_remember_window_position.setChecked(self.config["general"].get("remember_window_position", False))
+        font_size_mode = max(0, min(3, self.config["general"].get("font_size_mode", 0)))
+        self.dd_font_size.setCurrentIndex(font_size_mode)
+        self.apply_font_size(font_size_mode)
+        self.sb_default_sleep.setValue(int(float(self.config["general"].get("default_sleep_seconds", 1) or 1)))
+        self.cb_utc_filename.setChecked(self.config["general"].get("utc_filenames_only", False))
+        self.cb_4chan_filename.setChecked(self.config["general"].get("4chan_only_filename", False))
+        self.cb_4chan_utc_filename.setChecked(self.config["general"].get("4chan_utc_filenames", False))
+        self.cb_4chan_print_date.setChecked(self.config["general"].get("4chan_print_date", False))
+        self.update_4chan_download_option_combo()
+        self.cb_booru_md5_filename.setChecked(self.config["general"].get("booru_md5_filename", False))
+        self.cb_booru_utc_filename.setChecked(self.config["general"].get("booru_utc_filenames", False))
+        self.cb_booru_print_date.setChecked(self.config["general"].get("booru_print_date", True))
+        booru_idx = self.dd_booru_download_option.findData(self.config["general"].get("booru_download_option", ""))
+        self.dd_booru_download_option.setCurrentIndex(booru_idx if booru_idx >= 0 else 0)
+        self.cb_pull_cookies.setChecked(self.config["general"].get("pull_cookies_on_launch", False))
+        self.rb_today.setChecked(self.config["general"].get("use_today_date", True))
+        self.rb_upload.setChecked(not self.config["general"].get("use_today_date", True))
+        thumbnail_mode = self.config["general"].get("youtube_thumbnail_option", "uploader")
+        if thumbnail_mode not in {"uploader", "community"}:
+            thumbnail_mode = "uploader"
+            self.config["general"]["youtube_thumbnail_option"] = thumbnail_mode
+        thumbnail_idx = self.dd_youtube_thumbnail.findData(thumbnail_mode)
+        self.dd_youtube_thumbnail.setCurrentIndex(thumbnail_idx if thumbnail_idx >= 0 else 0)
+        sponsor_mode = self.config["general"].get("sponsorblock_mode")
+        if not sponsor_mode:
+            if self.config["general"].get("sponsorblock_remove", False):
+                sponsor_mode = "remove"
+            elif self.config["general"].get("sponsorblock_chapters", False):
+                sponsor_mode = "chapters"
+            else:
+                sponsor_mode = "disabled"
+        sponsor_idx = self.dd_sponsorblock.findData(sponsor_mode)
+        self.dd_sponsorblock.setCurrentIndex(sponsor_idx if sponsor_idx >= 0 else 2)
+        self.on_sponsorblock_mode_changed()
+        sponsor_categories = self.config["general"].get(
+            "sponsorblock_categories",
+            SPONSORBLOCK_DEFAULT_CATEGORIES,
+        )
+        if not isinstance(sponsor_categories, list):
+            sponsor_categories = SPONSORBLOCK_DEFAULT_CATEGORIES
+        sponsor_categories = {str(category) for category in sponsor_categories}
+        for category_id, checkbox in self.sponsorblock_category_checks.items():
+            blocked = checkbox.blockSignals(True)
+            checkbox.setChecked(category_id in sponsor_categories)
+            checkbox.blockSignals(blocked)
+        self.on_sponsorblock_categories_changed()
+
+        default_window_size = self.config["general"].get("default_window_size", [775, 675])
+        if not isinstance(default_window_size, list) or len(default_window_size) != 2:
+            default_window_size = [775, 675]
+        default_width = max(640, int(default_window_size[0]))
+        default_height = max(480, int(default_window_size[1]))
+        geo = self.config["general"].get("geometry") if self.cb_remember_window_position.isChecked() else None
+        screens = QtWidgets.QApplication.screens()
+        if geo and len(geo) == 4:
+            saved_rect = QtCore.QRect(*geo)
+            if (
+                saved_rect.width() >= 640
+                and saved_rect.height() >= 480
+                and any(screen.availableGeometry().intersects(saved_rect) for screen in screens)
+            ):
+                self.setGeometry(saved_rect)
+            else:
+                geo = None
+        if not geo:
+            self.resize(default_width, default_height)
+            screen = QtWidgets.QApplication.screenAt(QtGui.QCursor.pos())
+            if screen is None:
+                screen = QtWidgets.QApplication.primaryScreen()
+            if screen is not None:
+                available = screen.availableGeometry()
+                self.move(
+                    available.x() + max(0, (available.width() - self.width()) // 2),
+                    available.y() + max(0, (available.height() - self.height()) // 2),
+                )
+        self.dd_cookies.setCurrentText(self.config["general"].get("cookies", "None"))
+        self.dd_filename.setCurrentIndex(self.config["general"].get("filename_format", 0))
+        self.dd_date.setCurrentIndex(self.config["general"].get("date_format", 0))
+
+        ratios = self.config["general"].get("col_ratios")
+        widths = self.config["general"].get("col_widths")
+        if ratios and len(ratios) == self.tw.columnCount():
+            self._column_ratios = self.normalized_column_ratios(ratios)
+        elif widths and len(widths) == self.tw.columnCount():
+            self._column_ratios = self.normalized_column_ratios(widths)
+        else:
+            self._column_ratios = self.normalized_column_ratios(None)
+        QtCore.QTimer.singleShot(0, self.apply_column_ratios)
+
+        path = self.config["general"].get("path")
+        if not path:
+            path = QtCore.QStandardPaths.writableLocation(QtCore.QStandardPaths.StandardLocation.DesktopLocation)
+            self.config["general"]["path"] = path
+        self.le_path.setText(path)
+        self.last_browser_dir = self.config["general"].get("last_browser_dir", "C:\\Program Files")
+
+        # Auto-pull cookies on startup if enabled
+        if self.config["general"].get("pull_cookies_on_launch", False):
+            selected_browser = self.config["general"].get("cookies", "None")
+            if selected_browser != "None":
+                self.startup_cookie_browser = selected_browser
+
+    def closeEvent(self, event):
+        workers_stopped = self._stop_active_downloads_for_shutdown()
+        if not workers_stopped:
+            logger.error("Download workers are still releasing open files. Close request deferred.")
+            event.ignore()
+            return
+        if getattr(self, "dep_worker", None) and self.dep_worker.isRunning():
+            logger.info("Waiting for dependency worker to terminate...")
+            stop = getattr(self.dep_worker, "stop", None)
+            if stop is not None:
+                stop()
+            else:
+                self.dep_worker.terminate()
+            self.dep_worker.wait(1500)
+
+        self.save_config()
+        event.accept()
+
+    def on_dl_progress(self, item: QtWidgets.QTreeWidgetItem, emit_data):
+        try:
+            for data in emit_data:
+                index, update = data
+                if index == ItemRoles.SavedFilesRole:
+                    item.setData(0, ItemRoles.SavedFilesRole, update)
+                    item.setData(
+                        0,
+                        ItemRoles.SavedFileIdentitiesRole,
+                        {str(path): saved_file_identity(path) for path in update},
+                    )
+                    continue
+                if index == ItemRoles.HandoffTargetRole:
+                    item.setData(0, ItemRoles.HandoffTargetRole, update)
+                    self.queue_handoff_row_move(item, update)
+                    continue
+                if index == ItemRoles.HaltedProgressRole:
+                    item.setData(0, ItemRoles.HaltedProgressRole, bool(update))
+                    pb = self.tw.itemWidget(item, TreeColumn.PROGRESS)
+                    if pb is not None:
+                        pb.setStyleSheet(
+                            halted_progress_bar_stylesheet()
+                            if update
+                            else progress_bar_stylesheet()
+                        )
+                    continue
+                if index == TreeColumn.SPEED:
+                    continue
+                if index == TreeColumn.TITLE:
+                    update = item.data(0, ItemRoles.LinkRole) or update
+                if index != 2:
+                    item.setText(index, update)
+                    if index == TreeColumn.STATUS:
+                        halted = str(update) not in ("\u23f3", "\u2705", "Finished")
+                        item.setData(0, ItemRoles.HaltedProgressRole, halted)
+                        pb = self.tw.itemWidget(item, TreeColumn.PROGRESS)
+                        if pb is not None:
+                            pb.setStyleSheet(
+                                halted_progress_bar_stylesheet()
+                                if halted
+                                else progress_bar_stylesheet()
+                            )
+                else:
+                    pb = self.tw.itemWidget(item, index)
+                    try:
+                        value = round(float(update.replace("%", "")))
+                        pb.setValue(value)
+                        item.setData(TreeColumn.PROGRESS, ItemRoles.SortValueRole, value)
+                    except ValueError:
+                        pass
+                if index == TreeColumn.TITLE:
+                    item.setData(TreeColumn.TITLE, ItemRoles.SortValueRole, str(update).lower())
+                elif index == TreeColumn.SIZE:
+                    match = re.match(r"([\d.]+)\s*(KB|MB|GB)", str(update), re.I)
+                    if match:
+                        factor = {"KB": 1_000, "MB": 1_000_000, "GB": 1_000_000_000}[match.group(2).upper()]
+                        item.setData(TreeColumn.SIZE, ItemRoles.SortValueRole, float(match.group(1)) * factor)
+        except AttributeError:
+            logger.info(f"Download ({item.data(0, ItemRoles.IdRole)}) no longer exists")
