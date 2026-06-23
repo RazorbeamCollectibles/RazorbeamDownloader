@@ -100,6 +100,8 @@ def _configure_sponsorblock_postprocessor(
     sponsor_args = []
     video_id = youtube_video_id(link)
     segment_count = _segment_count(video_id, selected_categories)
+    if segment_count <= 0:
+        return
     if sponsor_mode == "chapters":
         _log_sponsorblock_mode(video_id, segment_count, logged_video_ids, "Adding skip chapters to final video via ffmpeg")
         sponsor_args.extend(["--sponsorblock-mark", categories])
@@ -114,13 +116,12 @@ def _configure_sponsorblock_postprocessor(
 
 
 def _log_sponsorblock_mode(video_id: str | None, segment_count: int, logged_video_ids: set, action: str) -> None:
-    if segment_count > 0:
-        noun = "chapter" if segment_count == 1 else "chapters"
-        logger.info(f"SponsorBlock: {segment_count} {noun} detected. Processing via ffmpeg...")
-        if video_id:
-            logged_video_ids.add(video_id)
-    else:
-        logger.info(f"SponsorBlock: {action} (Want the raw file? Check Options > YouTube)")
+    if segment_count <= 0:
+        return
+    noun = "chapter" if segment_count == 1 else "chapters"
+    logger.info(f"SponsorBlock: {segment_count} {noun} detected. Processing via ffmpeg...")
+    if video_id:
+        logged_video_ids.add(video_id)
 
 
 def _segment_count(video_id: str | None, categories: list[str]) -> int:

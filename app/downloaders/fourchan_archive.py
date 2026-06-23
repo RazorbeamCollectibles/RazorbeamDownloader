@@ -123,7 +123,6 @@ def download_archive_thread(worker, logger) -> bool:
         worker._last_saved_path = saved_files[-1]
         worker.signals.progress.emit(worker.item, [
             (ItemRoles.SavedFilesRole, [str(path) for path in saved_files]),
-            (TreeColumn.SPEED, "-"),
         ])
         logger.info(f"Download ({worker.id}) 4chan archive saved {len(saved_files)} media file(s).")
         return True
@@ -134,6 +133,5 @@ def download_archive_thread(worker, logger) -> bool:
         logger.error(f"Download ({worker.id}) 4chan archive download failed: {exc!r}")
         worker.signals.progress.emit(worker.item, [
             (TreeColumn.STATUS, "❌"),
-            (TreeColumn.SPEED, "-"),
         ])
         return False

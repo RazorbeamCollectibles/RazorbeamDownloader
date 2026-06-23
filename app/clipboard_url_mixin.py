@@ -34,6 +34,14 @@ class ClipboardUrlMixin:
         if self.clipboard.ownsClipboard():
             return
         raw_text = self.clipboard.text().strip()
+        if self.is_instagram_source_blob(raw_text):
+            source_key = raw_text[:2048]
+            if getattr(self, "_last_ignored_instagram_source", None) != source_key:
+                logger.info(
+                    "Instagram page source detected on clipboard; browser cookies are required for private Instagram media."
+                )
+                self._last_ignored_instagram_source = source_key
+            return
         urls = self.extract_input_urls(raw_text)
         if not urls:
             return
@@ -54,6 +62,12 @@ class ClipboardUrlMixin:
                 continue
             seen_keys.add(key)
             if self.is_internal_log_url(url):
+                continue
+            if self.is_page_chrome_url(url):
+                self._last_clipboard_url = url
+                continue
+            if self.block_razorbeam_site_url(url):
+                self._last_clipboard_url = url
                 continue
             if url in existing_lines:
                 continue
@@ -97,6 +111,8 @@ class ClipboardUrlMixin:
             return
         if self.canonical_download_key(link) in self.active_or_queued_download_keys(include_input=False):
             self.log_duplicate_youtube_skip(link)
+            return
+        if self.block_razorbeam_site_url(link):
             return
         if self.is_blacklisted_url(link):
             return
@@ -242,6 +258,72 @@ class ClipboardUrlMixin:
         for link in getattr(self, "pending_autostart_links", []):
             keys.add(self.canonical_download_key(link))
         return keys
+
+    def is_instagram_source_blob(self, text):
+        lowered = (text or "").lower()
+        if not lowered:
+            return False
+        has_instagram = "instagram.com" in lowered or "cdninstagram.com" in lowered
+        if not has_instagram:
+            return False
+        source_markers = (
+            "<!doctype",
+            "<html",
+            "<script",
+            "</script>",
+            "<meta",
+            "static.cdninstagram.com/rsrc.php",
+            "application/ld+json",
+            "instagram://",
+        )
+        if any(marker in lowered for marker in source_markers):
+            return True
+        # Copied page source from Instagram can be fragment-like but still contains
+        # enough page chrome to be dangerous for the global clipboard watcher.
+        return lowered.count("https://") >= 10 and (
+            "about.meta.com" in lowered
+            or "help.instagram.com" in lowered
+            or "developers.facebook.com/docs/instagram" in lowered
+            or "static.cdninstagram.com" in lowered
+        )
+
+    def is_page_chrome_url(self, url):
+        try:
+            parsed = urlparse(url)
+            host = parsed.netloc.lower().lstrip("www.").split(":", 1)[0]
+            path = parsed.path.lower()
+            query = parse_qs(parsed.query)
+            if host == "static.cdninstagram.com":
+                return True
+            if host.endswith("cdninstagram.com"):
+                if "rsrc.php" in path:
+                    return True
+                if not path or path == "/":
+                    return True
+                if any(token in path for token in ("/t51.2885-19/", "/t51.82787-19/")):
+                    return True
+                if any(size in url.lower() for size in ("150x150", "s150x150", "s206x206", "s100x100", "s320x320")):
+                    return True
+            if host in {
+                "about.meta.com",
+                "about.instagram.com",
+                "help.instagram.com",
+                "developers.facebook.com",
+                "threads.com",
+                "facebook.com",
+                "meta.com",
+            }:
+                return True
+            if host.endswith("instagram.com"):
+                if path.startswith("/_u/"):
+                    return True
+                if "hl" in query and not any(path.startswith(prefix) for prefix in ("/p/", "/reel/", "/tv/")):
+                    return True
+                if path.rstrip("/") in {"/about", "/accounts/login", "/accounts/signup"}:
+                    return True
+            return False
+        except Exception:
+            return False
 
     def completed_download_blocks_requeue(self, key, config_signature):
         for row in range(self.tw.topLevelItemCount()):

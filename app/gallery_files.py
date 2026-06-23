@@ -18,6 +18,61 @@ def _sha1_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _md5_file(path: Path) -> str:
+    digest = hashlib.md5()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(_HASH_CHUNK_SIZE), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def files_match_md5(left: Path, right: Path) -> bool:
+    try:
+        left = Path(left)
+        right = Path(right)
+        if not left.is_file() or not right.is_file():
+            return False
+        if left.stat().st_size != right.stat().st_size:
+            return False
+        return _md5_file(left) == _md5_file(right)
+    except OSError:
+        return False
+
+
+def find_existing_duplicate_by_md5(path: Path, *, exclude: set[Path] | None = None) -> Path | None:
+    try:
+        path = Path(path)
+        if not path.is_file() or path.name.endswith(".part"):
+            return None
+        excluded = set()
+        for excluded_path in exclude or set():
+            try:
+                excluded.add(Path(excluded_path).resolve())
+            except OSError:
+                excluded.add(Path(excluded_path).absolute())
+        size = path.stat().st_size
+        digest = _md5_file(path)
+        for candidate in sorted(path.parent.iterdir(), key=lambda p: p.name.lower()):
+            try:
+                if not candidate.is_file() or candidate.name.endswith(".part"):
+                    continue
+                try:
+                    resolved = candidate.resolve()
+                except OSError:
+                    resolved = candidate.absolute()
+                if resolved in excluded:
+                    continue
+                if candidate.stat().st_size != size:
+                    continue
+                if _md5_file(candidate) == digest:
+                    return candidate
+            except OSError:
+                continue
+    except OSError:
+        return None
+    return None
+
+
 def remove_duplicate_files(files: list[Path], *, worker_id: int) -> int:
     """Remove byte-identical files created by one gallery-dl run."""
     seen: dict[tuple[int, str], Path] = {}
@@ -37,6 +92,69 @@ def remove_duplicate_files(files: list[Path], *, worker_id: int) -> int:
                 seen[key] = file_path
         except Exception as e:
             logger.warning(f"Download ({worker_id}) Duplicate media cleanup skipped for {file_path}: {e}")
+    return removed
+
+
+def remove_duplicate_files_against_directory(files: list[Path], *, worker_id: int) -> int:
+    """Remove byte-identical newly created files when the output folder already has them."""
+    candidates = []
+    seen_paths = set()
+    for path in files:
+        file_path = Path(path)
+        try:
+            resolved = file_path.resolve()
+        except OSError:
+            resolved = file_path.absolute()
+        if resolved in seen_paths or not file_path.is_file() or file_path.name.endswith(".part"):
+            continue
+        seen_paths.add(resolved)
+        candidates.append(file_path)
+
+    if not candidates:
+        return 0
+
+    candidate_sizes = set()
+    for path in candidates:
+        try:
+            candidate_sizes.add(path.stat().st_size)
+        except OSError:
+            pass
+
+    preserved: dict[tuple[int, str], Path] = {}
+    candidate_resolved = {path.resolve() for path in candidates}
+    for directory in {path.parent for path in candidates}:
+        try:
+            existing_files = list(directory.iterdir())
+        except OSError:
+            continue
+        for existing in existing_files:
+            try:
+                if not existing.is_file() or existing.name.endswith(".part"):
+                    continue
+                if existing.resolve() in candidate_resolved:
+                    continue
+                size = existing.stat().st_size
+                if size not in candidate_sizes:
+                    continue
+                key = (size, _sha1_file(existing))
+                preserved.setdefault(key, existing)
+            except OSError:
+                continue
+
+    current: dict[tuple[int, str], Path] = {}
+    removed = 0
+    for path in sorted(candidates, key=lambda p: p.name.lower()):
+        try:
+            size = path.stat().st_size
+            key = (size, _sha1_file(path))
+            if key in preserved or key in current:
+                path.unlink()
+                removed += 1
+                logger.info(f"Download ({worker_id}) Removed duplicate media file: {path.name}")
+            else:
+                current[key] = path
+        except Exception as e:
+            logger.warning(f"Download ({worker_id}) Duplicate media cleanup skipped for {path}: {e}")
     return removed
 
 

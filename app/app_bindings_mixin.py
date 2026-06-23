@@ -36,8 +36,7 @@ class AppBindingsMixin:
                 control.color_changed.connect(
                     lambda value, section=section, key=key: self.on_color_changed(section, key, value)
                 )
-        self.dd_cookies.currentTextChanged.connect(self.test_cookie)
-        self.dd_cookies.currentTextChanged.connect(lambda text: [self.config["general"].update({"cookies": text}), self.reset_last_clipboard()])
+        self.dd_cookies.currentIndexChanged.connect(self.on_cookie_selection_changed)
 
         # Live update of other general options in self.config dict while application is running
         self.cb_shutdown.toggled.connect(lambda checked: [self.config["general"].update({"shutdown_after": checked}), self.reset_last_clipboard()])

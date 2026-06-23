@@ -12,6 +12,8 @@ ROOT.mkdir(parents=True, exist_ok=True)
 BIN_DIR = LOCAL_DATA_DIR / "dependencies"
 PY_DEPS_ROOT = BIN_DIR / "python"
 COOKIES_DIR = BIN_DIR / "cookies"
+for _runtime_dir in (LOCAL_DATA_DIR, BIN_DIR, PY_DEPS_ROOT, COOKIES_DIR, BIN_DIR / "color_schemes"):
+    _runtime_dir.mkdir(parents=True, exist_ok=True)
 _PY_DEPS_DIR = None
 
 
@@ -24,14 +26,27 @@ def _is_complete_python_deps_dir(path):
         Path("curl_cffi") / "__init__.py",
         Path("requests") / "__init__.py",
     )
-    return path.is_dir() and all((path / marker).is_file() for marker in required)
+    try:
+        return path.is_dir() and all((path / marker).is_file() for marker in required)
+    except OSError:
+        return False
 
 
 def _select_python_deps_dir():
     if PY_DEPS_ROOT.exists():
-        slots = [path for path in PY_DEPS_ROOT.iterdir() if _is_complete_python_deps_dir(path)]
+        try:
+            candidates = list(PY_DEPS_ROOT.iterdir())
+        except OSError:
+            candidates = []
+        slots = [path for path in candidates if _is_complete_python_deps_dir(path)]
         if slots:
-            return max(slots, key=lambda path: path.stat().st_mtime)
+            def slot_mtime(path):
+                try:
+                    return path.stat().st_mtime
+                except OSError:
+                    return 0
+
+            return max(slots, key=slot_mtime)
     return PY_DEPS_ROOT / "pending"
 
 
@@ -110,6 +125,7 @@ class ItemRoles:
     HaltedProgressRole = QtCore.Qt.UserRole + 11
     CookieRetryAllowedRole = QtCore.Qt.UserRole + 12
     CookiePromptedRole = QtCore.Qt.UserRole + 13
+    ResumeSourceIdRole = QtCore.Qt.UserRole + 14
     SortValueRole = QtCore.Qt.UserRole + 20
 
 
@@ -127,4 +143,3 @@ class TreeColumn:
     PROGRESS = 2
     STATUS = 3
     BATCH = 4
-    SPEED = 5

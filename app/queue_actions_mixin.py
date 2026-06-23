@@ -5,19 +5,87 @@ import logging
 from PySide6 import QtCore, QtWidgets
 from app_ui_builder import DownloadTreeItem
 from color_theme import progress_bar_stylesheet
+from network_capture import extract_segmented_streams_from_capture
 
 from utils import ItemRoles
 
 logger = logging.getLogger(__name__)
 
 
-def instagram_dialog_tools():
-    from ui.dialogs import extract_high_res_instagram_cdn_links
-
-    return extract_high_res_instagram_cdn_links
-
-
 class QueueActionsMixin:
+    def import_network_capture(self):
+        capture_path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Import network capture",
+            self.le_path.text() or QtCore.QDir.homePath(),
+            "Network captures (*.har *.json *.txt);;All files (*.*)",
+        )
+        if not capture_path:
+            return
+        try:
+            candidates = extract_segmented_streams_from_capture(capture_path)
+        except Exception as e:
+            logger.error(f"Network capture import failed: {e}")
+            return QtWidgets.QMessageBox.warning(self, "Network Capture", f"Could not import capture:\n{e}")
+        if not candidates:
+            logger.info("Network capture import found no segmented stream candidates.")
+            return QtWidgets.QMessageBox.information(
+                self,
+                "Network Capture",
+                "No segmented stream candidates found in this capture.",
+            )
+
+        path = self.le_path.text()
+        if not path:
+            return QtWidgets.QMessageBox.information(self, "Application Message", "Required field (Output directory) missing.")
+
+        queued = 0
+        existing_keys = self.active_or_queued_download_keys(include_input=False)
+        for candidate in candidates[:1]:
+            link = candidate.first_chunk_url
+            key = self.canonical_download_key(link)
+            if key in existing_keys:
+                continue
+            if not any(str(name).lower() == "cookie" for name in candidate.headers):
+                logger.info(
+                    "Network capture import warning: Cookie header missing. "
+                    "Sanitized HAR exports may omit the signed session data needed for protected segmented streams."
+                )
+            config = self.config.copy()
+            config["general"] = config["general"].copy()
+            config["general"]["segmented_capture_headers"] = {link: candidate.headers}
+            config_signature = self.download_config_signature(config, self.dd_preset.currentText())
+            item = DownloadTreeItem(self.tw, [link, "-", "", "\u23f3", "-"])
+            pb = QtWidgets.QProgressBar()
+            pb.setStyleSheet(progress_bar_stylesheet())
+            pb.setTextVisible(False)
+            self.tw.setItemWidget(item, 2, pb)
+            [item.setTextAlignment(i, QtCore.Qt.AlignmentFlag.AlignCenter) for i in range(self.tw.columnCount())]
+            item.setData(0, ItemRoles.IdRole, self.index)
+            item.setData(0, ItemRoles.LinkRole, link)
+            item.setData(0, ItemRoles.PathRole, path)
+            item.setData(0, ItemRoles.PresetRole, self.dd_preset.currentText())
+            item.setData(0, ItemRoles.ConfigRole, config)
+            item.setData(0, ItemRoles.ConfigSignatureRole, config_signature)
+            worker = self.create_download_worker(item, config, link, path, self.dd_preset.currentText())
+            kind = "manifest" if candidate.quality == "manifest" else f"{candidate.quality} segmented stream"
+            logger.info(
+                f"Network capture import queued {kind} "
+                f"for selected id {candidate.asset_id}."
+            )
+            logger.info(f"Queued download ({self.index}) added {link}")
+            self.queue_worker(self.index, worker, autostart=True)
+            existing_keys.add(key)
+            self.index += 1
+            queued += 1
+        if queued:
+            if self.dependencies_ready:
+                self.schedule_pending_downloads()
+            else:
+                logger.info("Dependency checks still running; capture import queued download(s) will start when checks finish.")
+        else:
+            logger.info("Network capture import found only duplicate stream candidates.")
+
     def button_path(self):
         path = QtWidgets.QFileDialog.getExistingDirectory(
             self,
@@ -35,22 +103,13 @@ class QueueActionsMixin:
         links = self.te_link.toPlainText().strip()
         path = self.le_path.text()
 
-        # Check if the pasted text is Instagram raw JSON or HTML page source
-        is_json = links.startswith("{") or links.startswith("[")
-        is_html = "<html>" in links.lower() or "<!doctype" in links.lower() or "cdninstagram.com" in links
-        if is_json or is_html:
-            try:
-                extract_high_res_instagram_cdn_links = instagram_dialog_tools()
-                urls = extract_high_res_instagram_cdn_links(links)
-                if urls:
-                    self.te_link.clear()
-                    self.te_link.setPlainText("\n".join(urls))
-                    links = "\n".join(urls)
-                    logger.info(f"Successfully extracted {len(urls)} direct media URL(s) from pasted source.")
-                else:
-                    logger.warning("No media URLs could be extracted from the pasted source.")
-            except Exception as e:
-                logger.error(f"Failed to extract URLs from pasted source: {e}")
+        if self.is_instagram_source_blob(links):
+            logger.info("Instagram page source was pasted. Browser cookies are required for private Instagram media.")
+            return QtWidgets.QMessageBox.warning(
+                self,
+                "Instagram Cookies Required",
+                "Instagram page source import has been removed. Import browser cookies and queue the Instagram URL instead.",
+            )
 
         queued_links = self.extract_input_urls(links)
         if not queued_links:
@@ -77,6 +136,10 @@ class QueueActionsMixin:
 
         for link in queued_links:
             if self.is_internal_log_url(link):
+                continue
+            if self.is_page_chrome_url(link):
+                continue
+            if self.block_razorbeam_site_url(link):
                 continue
             key = self.canonical_download_key(link)
             if key in seen_keys or key in existing_keys:

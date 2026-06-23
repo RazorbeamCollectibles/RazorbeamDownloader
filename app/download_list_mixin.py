@@ -7,6 +7,7 @@ import sys
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from color_theme import halted_progress_bar_stylesheet, progress_bar_stylesheet
+from ui.option_widgets import SelectAllDoubleSpinBox
 from utils import ItemRoles, TreeColumn
 
 logger = logging.getLogger(__name__)
@@ -35,7 +36,6 @@ class DownloadListMixin:
             item = getattr(worker, "item", None)
             if item is not None:
                 item.setText(TreeColumn.STATUS, "⚠️")
-                item.setText(TreeColumn.SPEED, "-")
                 item.setData(0, ItemRoles.HaltedProgressRole, True)
                 progress = self.tw.itemWidget(item, TreeColumn.PROGRESS)
                 if progress is not None:
@@ -57,7 +57,20 @@ class DownloadListMixin:
         if item:
             item_path = item.data(0, ItemRoles.PathRole)
             item_link = item.data(0, ItemRoles.LinkRole)
-            worker = self.workers.get(item.data(0, ItemRoles.IdRole)) or self.to_dl.get(item.data(0, ItemRoles.IdRole))
+            item_id = item.data(0, ItemRoles.IdRole)
+            worker = self.workers.get(item_id) or self.to_dl.get(item_id)
+            row_is_active = item_id in self.workers or item_id in self.to_dl
+            row_is_halted = (
+                bool(item.data(0, ItemRoles.HaltedProgressRole))
+                and not row_is_active
+                and item.text(TreeColumn.STATUS) == "\u26a0\ufe0f"
+            )
+            cancel_row_action = None
+            resume_row_action = None
+            if row_is_active:
+                cancel_row_action = menu.addAction(qta_icon("mdi6.cancel"), "Cancel this download")
+            elif row_is_halted:
+                resume_row_action = menu.addAction(qta_icon("mdi6.play"), "Resume this download")
             current_sleep = item.data(0, ItemRoles.SleepSecondsRole)
             if current_sleep is None and worker is not None:
                 current_sleep = getattr(worker, "sleep_seconds", None)
@@ -74,21 +87,68 @@ class DownloadListMixin:
             elif action == open_folder_action:
                 self.open_folder(item_path)
                 logger.info(f"Opened folder: {item_path}")
+            elif action == cancel_row_action:
+                self.cancel_download_item(item)
+            elif action == resume_row_action:
+                self.resume_download_item(item)
             elif action == sleep_action:
-                seconds, ok = QtWidgets.QInputDialog.getDouble(
-                    self,
-                    "Sleep timer",
-                    "How many seconds between downloads?",
-                    float(current_sleep),
-                    0.0,
-                    3600.0,
-                    2,
-                )
+                seconds, ok = self.ask_sleep_timer_seconds(float(current_sleep))
                 if ok:
                     item.setData(0, ItemRoles.SleepSecondsRole, seconds)
                     if worker is not None:
                         worker.set_sleep_seconds(seconds)
                     logger.info(f"Download ({item.data(0, ItemRoles.IdRole)}) Sleep timer set to {seconds:g} second(s).")
+
+    def ask_sleep_timer_seconds(self, current_sleep: float):
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle("Sleep timer")
+        layout = QtWidgets.QVBoxLayout(dialog)
+        layout.addWidget(QtWidgets.QLabel("How many seconds between downloads?"))
+
+        row = QtWidgets.QHBoxLayout()
+        spinbox = SelectAllDoubleSpinBox(dialog)
+        spinbox.setRange(0.0, 3600.0)
+        spinbox.setDecimals(2)
+        spinbox.setSingleStep(0.25)
+        spinbox.setValue(float(current_sleep))
+        spinbox.setFixedWidth(100)
+        row.addWidget(spinbox)
+        row.addWidget(QtWidgets.QLabel("second(s)"))
+        row.addStretch()
+        layout.addLayout(row)
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok
+            | QtWidgets.QDialogButtonBox.StandardButton.Cancel
+        )
+        layout.addWidget(buttons)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+
+        spinbox.setFocus(QtCore.Qt.FocusReason.OtherFocusReason)
+        spinbox.selectAll()
+        ok = dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted
+        return spinbox.value(), ok
+
+    def cancel_download_item(self, item):
+        item_id = item.data(0, ItemRoles.IdRole)
+        worker = self.workers.get(item_id) or self.to_dl.get(item_id)
+        if worker is None:
+            return
+        worker.stop()
+        self.to_dl.pop(item_id, None)
+        self.workers.pop(item_id, None)
+        item.setText(TreeColumn.STATUS, "\u26a0\ufe0f")
+        item.setData(0, ItemRoles.HaltedProgressRole, True)
+        progress = self.tw.itemWidget(item, TreeColumn.PROGRESS)
+        if progress is not None:
+            progress.setStyleSheet(halted_progress_bar_stylesheet())
+        logger.info(f"Download ({item_id}) cancellation requested. Right-click again to resume.")
+        self.schedule_pending_downloads()
+        self.pb_download.setEnabled(bool(self.workers))
+
+    def resume_download_item(self, item):
+        self.retry_download_item(item)
 
     def remove_item(self, item, column):
         item_id = item.data(0, ItemRoles.IdRole)
@@ -137,7 +197,7 @@ class DownloadListMixin:
             if finished_file:
                 self._select_file_in_explorer(finished_file)
                 return
-            self.retry_download_item(item)
+            self.resume_download_item(item)
             return
         if status in ("Finished", "✅"):
             path = item.data(0, ItemRoles.PathRole)
@@ -199,6 +259,8 @@ class DownloadListMixin:
         old_id = item.data(0, ItemRoles.IdRole)
         if old_id in self.workers:
             return
+        if bool(item.data(0, ItemRoles.HaltedProgressRole)):
+            logger.info(f"Download ({old_id}) resuming. Continuing where possible.")
 
         new_id = self.index
         self.index += 1
@@ -207,7 +269,6 @@ class DownloadListMixin:
         item.setText(TreeColumn.SIZE, "-")
         item.setText(TreeColumn.STATUS, "⏳")
         item.setText(TreeColumn.BATCH, "-")
-        item.setText(TreeColumn.SPEED, "-")
         item.setData(0, ItemRoles.HaltedProgressRole, False)
         pb = self.tw.itemWidget(item, TreeColumn.PROGRESS)
         if pb:
@@ -215,7 +276,9 @@ class DownloadListMixin:
             pb.setStyleSheet(progress_bar_stylesheet())
 
         worker = self.create_download_worker(item, config, link, path, preset)
-        logger.info(f"Retrying cancelled download ({new_id}) {link}")
+        source_id = item.data(0, ItemRoles.ResumeSourceIdRole) or old_id
+        item.setData(0, ItemRoles.ResumeSourceIdRole, source_id)
+        logger.info(f"Resuming cancelled download ({new_id}) from Download ({source_id}): {link}")
         self.queue_worker(new_id, worker, autostart=True)
 
     def clear_downloads(self):

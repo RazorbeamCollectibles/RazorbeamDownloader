@@ -15,8 +15,8 @@ from output_leases import CATBOX_TRANSFERS, catbox_url_from_info, catbox_url_key
 from runtime_support import stored_cookie_file
 from tool_paths import installed_or_system_tool
 from url_rules import SEGMENTED_SITE_MARKER
-from url_rules import is_encoded_hls_url, is_extractor_managed_url, is_priority_hls_host_url
-from url_rules import is_special_video_host_url, is_twitter_url, is_vidara_url, is_youtube_collection_url
+from url_rules import is_auth_gated_profile_host_url, is_encoded_hls_url, is_extractor_managed_url, is_priority_hls_host_url
+from url_rules import is_segmented_proxy_url, is_special_video_host_url, is_twitter_url, is_vidara_url, is_youtube_collection_url
 from url_rules import needs_browser_impersonation, needs_chrome_headers
 from utils import ItemRoles, TreeColumn
 from youtube_pipeline import configure_youtube_postprocessors, install_prepare_filename_hook, is_youtube_url
@@ -54,6 +54,14 @@ def _is_catbox_url(link: str) -> bool:
         return False
 
 
+def _is_redgifs_user_url(link: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(str(link or ""))
+        return (parsed.hostname or "").lower().endswith("redgifs.com") and parsed.path.lower().startswith("/users/")
+    except Exception:
+        return False
+
+
 def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_factory):
     # ------------------------------------------------------------------
     # Custom direct CDN / file intercept branch
@@ -68,6 +76,20 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
     is_catbox = _is_catbox_url(self.link)
     is_instagram = "instagram.com" in link_lower
     instagram_private = instagram_privacy_status(self.link) is True if is_instagram else False
+    if is_segmented_proxy_url(self.link):
+        self._download_segmented_proxy()
+        self.emit_finished()
+        return
+    if is_auth_gated_profile_host_url(self.link):
+        logger.info(
+            f"Download ({self.id}) Auth-gated profile host detected. "
+            "Skipping generic fallbacks; no public media endpoint was exposed."
+        )
+        self.signals.progress.emit(self.item, [
+            (TreeColumn.STATUS, "\u274c"),
+        ])
+        self.emit_finished()
+        return
     is_direct = (
         "cdninstagram.com" in link_lower or 
         any(link_lower.split("?")[0].endswith(ext) for ext in (".webp", ".jpg", ".jpeg", ".png", ".gif", ".mp4", ".mp3", ".webm", ".pdf", ".css", ".js", ".ico"))
@@ -121,7 +143,6 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
                 self.signals.progress.emit(self.item, [
                     (TreeColumn.PROGRESS, "100%"),
                     (TreeColumn.STATUS, "✅"),
-                    (TreeColumn.SPEED, "-"),
                 ])
                 self.emit_finished()
                 return
@@ -139,7 +160,6 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
         elif self._stop:
             self.signals.progress.emit(self.item, [
                 (TreeColumn.STATUS, "⚠️"),
-                (TreeColumn.SPEED, "-"),
             ])
             self.emit_finished()
             return
@@ -147,6 +167,12 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
             logger.info(f"Download ({self.id}) gallery-dl Instagram extractor failed; trying native fallback.")
             self.signals.progress.emit(self.item, [(TreeColumn.STATUS, "\u23f3")])
         elif is_twitter_url(self.link):
+            if self._gallery_finalize_blocked:
+                self.signals.progress.emit(self.item, [
+                    (TreeColumn.STATUS, "\u26a0\ufe0f"),
+                ])
+                self.emit_finished()
+                return
             logger.info(f"Download ({self.id}) gallery-dl Twitter extractor failed; trying native fallback.")
             self.signals.progress.emit(self.item, [(TreeColumn.STATUS, "⏳")])
         else:
@@ -202,7 +228,6 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
             self.signals.progress.emit(self.item, [
                 (TreeColumn.PROGRESS, "100%"),
                 (TreeColumn.STATUS, "✅"),
-                (TreeColumn.SPEED, "-"),
             ])
             self.emit_finished()
             return
@@ -259,11 +284,16 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
     ydl_opts['age_limit'] = 18
     ydl_opts['overwrites'] = True
     is_youtube_collection = is_youtube_collection_url(self.link)
+    is_redgifs_user = _is_redgifs_user_url(self.link)
     ydl_opts['noplaylist'] = not is_youtube_collection
     if is_youtube_collection:
         ydl_opts['sleep_interval'] = self.sleep_seconds
         ydl_opts['max_sleep_interval'] = self.sleep_seconds
+        self._native_playlist_sleep_seconds = self.sleep_seconds
         logger.info(f"Download ({self.id}) YouTube batch detected: Sleeping {self.sleep_seconds:g} seconds between each download.")
+    elif is_redgifs_user:
+        plural = "s" if self.sleep_seconds != 1 else ""
+        logger.info(f"Download ({self.id}) Redgifs batch detected: Sleeping {self.sleep_seconds:g} second{plural} between each download.")
     ydl_opts['extract_flat'] = False
     if needs_browser_impersonation(self.link):
         ydl_opts['impersonate'] = 'chrome'
@@ -304,7 +334,7 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
         configure_youtube_postprocessors(ydl_opts, self.link, self.config, self._logged_sponsorblock_ids)
 
     cookie_browser = self.config["general"].get("cookies", "None")
-    if cookie_browser != "None" and (not is_instagram or instagram_private or self._cookie_retry_allowed):
+    if cookie_browser != "None" and (not is_instagram or instagram_private or self._cookie_retry_allowed or is_instagram):
         cookie_file = stored_cookie_file(cookie_browser)
         if cookie_file:
             ydl_opts['cookiefile'] = str(cookie_file)
@@ -451,7 +481,6 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
         stopped_logged = True
         self.signals.progress.emit(self.item, [
             (TreeColumn.STATUS, "\u26a0\ufe0f"),
-            (TreeColumn.SPEED, "-"),
             (ItemRoles.HaltedProgressRole, True),
         ])
         success = False
@@ -471,7 +500,6 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
             logger.info(f"Download ({self.id}) stopped.")
         self.signals.progress.emit(self.item, [
             (TreeColumn.STATUS, "\u26a0\ufe0f"),
-            (TreeColumn.SPEED, "-"),
             (ItemRoles.HaltedProgressRole, True),
         ])
         self.emit_finished()
@@ -484,6 +512,23 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
     used_fallback = False
     def log_saved_after_fallback():
         return None
+
+    certificate_abort_logged = False
+
+    def abort_after_certificate_failure() -> bool:
+        nonlocal certificate_abort_logged
+        if not self._certificate_failure_seen:
+            return False
+        if not certificate_abort_logged:
+            logger.info(
+                f"Download ({self.id}) Certificate verification failed. "
+                "Skipping remaining generic fallbacks for this site."
+            )
+            certificate_abort_logged = True
+        self.signals.progress.emit(self.item, [
+            (TreeColumn.STATUS, "\u274c"),
+        ])
+        return True
 
     if (
         (not success or self._had_error)
@@ -501,18 +546,6 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
             used_fallback = True
             success = True
             self._had_error = False
-
-    if (
-        (not success or self._had_error)
-        and not self._stop
-        and is_instagram
-        and instagram_private
-        and self._cookie_prompted
-    ):
-        self.signals.private_instagram.emit(self.item, self.link)
-        self.signals.progress.emit(self.item, [(TreeColumn.STATUS, "\u274c")])
-        self.emit_finished()
-        return
 
     if (not success or self._had_error) and not self._stop:
         site_name = None
@@ -536,6 +569,9 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
         )
 
     if (not success or self._had_error) and not self._stop and not is_twitter_url(self.link):
+        if abort_after_certificate_failure():
+            self.emit_finished()
+            return
         success = False
         extractor_managed = is_extractor_managed_url(self.link)
         plain_last_allowed = not extractor_managed or bool(self._prefetched_title)
@@ -554,6 +590,9 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
             if extractor_managed:
                 logger.info(f"Download ({self.id}) Checking for gallery-dl fallback.")
                 gdl_ok = self._fallback_gallery_dl()
+                if abort_after_certificate_failure():
+                    self.emit_finished()
+                    return
                 if gdl_ok and self._validate_created_media():
                     logger.info(f"Download ({self.id}) Fallback result: gallery-dl extractor fallback succeeded.")
                     log_saved_after_fallback()
@@ -567,6 +606,9 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
             else:
                 logger.info(f"Download ({self.id}) Checking for video host unwrap fallback.")
                 host_unwrap_ok = self._download_video_host_link(silent_if_unavailable=True)
+                if abort_after_certificate_failure():
+                    self.emit_finished()
+                    return
                 if host_unwrap_ok:
                     logger.info(f"Download ({self.id}) Fallback result: video host unwrap succeeded.")
                     log_saved_after_fallback()
@@ -577,6 +619,9 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
                     logger.info(f"Download ({self.id}) Video host unwrap method failed.")
                     logger.info(f"Download ({self.id}) Checking for hidden video map fallback.")
                     video_map_ok = self._download_video_map(silent_if_unavailable=True)
+                    if abort_after_certificate_failure():
+                        self.emit_finished()
+                        return
                     if video_map_ok:
                         logger.info(f"Download ({self.id}) Fallback result: hidden video map succeeded.")
                         log_saved_after_fallback()
@@ -587,6 +632,9 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
                         logger.info(f"Download ({self.id}) Hidden video map method failed.")
                         logger.info(f"Download ({self.id}) Checking for JWPlayer source fallback.")
                         jwplayer_ok = self._download_jwplayer_sources(silent_if_unavailable=True)
+                        if abort_after_certificate_failure():
+                            self.emit_finished()
+                            return
                         if jwplayer_ok:
                             logger.info(f"Download ({self.id}) Fallback result: JWPlayer source extraction succeeded.")
                             log_saved_after_fallback()
@@ -597,6 +645,9 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
                             logger.info(f"Download ({self.id}) JWPlayer source method failed.")
                             logger.info(f"Download ({self.id}) Checking for KVS license-code fallback.")
                             kvs_ok = self._download_kvs_obfuscated(silent_if_unavailable=True)
+                            if abort_after_certificate_failure():
+                                self.emit_finished()
+                                return
                             if kvs_ok:
                                 logger.info(f"Download ({self.id}) Fallback result: KVS license-code workaround succeeded.")
                                 log_saved_after_fallback()
@@ -607,6 +658,9 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
                                 logger.info(f"Download ({self.id}) KVS license-code method failed.")
                                 logger.info(f"Download ({self.id}) Checking for encoded HLS fallback.")
                                 hls_ok = self._download_encoded_hls(silent_if_unavailable=True)
+                                if abort_after_certificate_failure():
+                                    self.emit_finished()
+                                    return
                                 if hls_ok:
                                     logger.info(f"Download ({self.id}) Fallback result: encoded HLS workaround succeeded.")
                                     log_saved_after_fallback()
@@ -617,6 +671,9 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
                                     logger.info(f"Download ({self.id}) Encoded HLS method failed.")
                                     logger.info(f"Download ({self.id}) Checking for AJAX reversebuffer fallback.")
                                     reversebuffer_ok = self._download_ajax_reversebuffer(silent_if_unavailable=True)
+                                    if abort_after_certificate_failure():
+                                        self.emit_finished()
+                                        return
                                     if reversebuffer_ok:
                                         logger.info(f"Download ({self.id}) Fallback result: AJAX reversebuffer workaround succeeded.")
                                         log_saved_after_fallback()
@@ -627,6 +684,9 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
                                         logger.info(f"Download ({self.id}) AJAX reversebuffer method failed.")
                                         logger.info(f"Download ({self.id}) Checking for iframe hash fallback.")
                                         hash_embed_ok = self._download_hash_embed(silent_if_unavailable=True)
+                                        if abort_after_certificate_failure():
+                                            self.emit_finished()
+                                            return
                                         if hash_embed_ok:
                                             logger.info(f"Download ({self.id}) Fallback result: iframe hash unwrap succeeded.")
                                             log_saved_after_fallback()
@@ -644,6 +704,9 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
                                                     silent_if_unavailable=True,
                                                     require_title_match=extractor_managed,
                                                 )
+                                                if abort_after_certificate_failure():
+                                                    self.emit_finished()
+                                                    return
                                                 if plain_mp4_ok:
                                                     logger.info(f"Download ({self.id}) Fallback result: plain MP4 page scan succeeded.")
                                                     log_saved_after_fallback()
@@ -668,6 +731,24 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
             success = False
             self._had_error = True
 
+    if (
+        (not success or self._had_error)
+        and not used_fallback
+        and self._site_403_seen
+        and not self._stop
+        and not is_segmented_proxy_url(self.link)
+    ):
+        logger.info(f"Download ({self.id}) Checking segmented proxy countermeasure before wrapper alert.")
+        segmented_ok = self._download_segmented_proxy()
+        if segmented_ok and self._validate_created_media():
+            logger.info(f"Download ({self.id}) Fallback result: segmented proxy countermeasure succeeded.")
+            log_saved_after_fallback()
+            used_fallback = True
+            success = True
+            self._had_error = False
+        else:
+            logger.info(f"Download ({self.id}) Segmented proxy countermeasure did not find a playable stream.")
+
     if (not success or self._had_error) and not used_fallback and self._site_403_seen and not self._stop:
         logger.info(
             f"Download ({self.id}) ALERT: Requested site is a wrapper for the video you want. "
@@ -675,13 +756,11 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
         )
         self.signals.progress.emit(self.item, [
             (TreeColumn.STATUS, "⛔"),
-            (TreeColumn.SPEED, "-"),
         ])
 
     if (not success or self._had_error) and not used_fallback and not self._site_403_seen and not self._stop:
         self.signals.progress.emit(self.item, [
             (TreeColumn.STATUS, "❌"),
-            (TreeColumn.SPEED, "-"),
         ])
 
     if success and not self._had_error:
@@ -690,12 +769,12 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
     if success and not self._had_error:
         if is_youtube:
             self._apply_youtube_generated_thumbnail()
+        self._fix_black_first_frame()
         if not used_fallback:
             logger.info(f"Download ({self.id}) Native rbdownloader download path succeeded.")
         self.signals.progress.emit(self.item, [
             (TreeColumn.PROGRESS, "100%"),
             (TreeColumn.STATUS, "✅"),
-            (TreeColumn.SPEED, "-"),
         ])
 
     self.emit_finished()

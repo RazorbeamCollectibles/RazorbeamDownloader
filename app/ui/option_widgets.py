@@ -147,3 +147,28 @@ class NoWheelComboBox(QtWidgets.QComboBox):
         event.ignore()
 
 
+class SelectAllDoubleSpinBox(QtWidgets.QDoubleSpinBox):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._select_on_mouse_release = False
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        QtCore.QTimer.singleShot(0, self.selectAll)
+        self._select_on_mouse_release = True
+
+    def mousePressEvent(self, event):
+        already_focused = self.hasFocus()
+        super().mousePressEvent(event)
+        if already_focused:
+            QtCore.QTimer.singleShot(0, self.selectAll)
+        else:
+            self._select_on_mouse_release = True
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        if self._select_on_mouse_release:
+            self._select_on_mouse_release = False
+            QtCore.QTimer.singleShot(0, self.selectAll)
+
+

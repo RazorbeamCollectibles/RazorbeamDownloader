@@ -7,3 +7,4 @@ yt-dlp[default,curl-cffi]
 gallery-dl
 curl-cffi
 Pillow
+playwright

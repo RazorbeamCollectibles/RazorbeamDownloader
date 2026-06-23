@@ -4,20 +4,19 @@ import html
 import json
 import re
 import subprocess
+import sys
 import time
 import urllib.parse
 from pathlib import Path
 from urllib.parse import urlparse
 
-import yt_dlp
-
-from cancellation_runtime import run_ytdlp_download, sleep_interruptibly
+from cancellation_runtime import sleep_interruptibly
 from downloaders.filename import get_unique_path, reserve_unique_output_path, sanitize_filename_core
 from filename_rules import apply_date_format, basic_utc_filename
 from http_client import add_browser_cookie_header, chrome_html_headers, chrome_media_headers, chrome_session, curl_requests
 from kvs import real_url as kvs_real_url
 from media_decode import decode_media_url_candidates, iter_string_values, normalize_hls_url, unpack_packed_js_blocks
-from tool_paths import installed_or_system_tool, tool_or_name
+from tool_paths import tool_or_name
 from utils import TreeColumn
 
 
@@ -136,16 +135,14 @@ def download_encoded_hls(worker, logger, worker_logger_cls, silent_if_unavailabl
                     elapsed = time.time() - start_time
                     speed = downloaded_size / elapsed if elapsed > 0 else 0
                     self.signals.progress.emit(self.item, [
-                        (TreeColumn.SIZE, f"{total_size / 1_000_000:.2f} MB" if total_size else "N/A"),
+                        (TreeColumn.SIZE, f"{downloaded_size / 1_000_000:.2f} MB"),
                         (TreeColumn.PROGRESS, percent_str),
-                        (TreeColumn.SPEED, f"{speed / 1_000_000:.2f} MB/s" if speed else "N/A"),
                     ])
             self._created_files.append(out_path)
             self._last_saved_path = out_path
             self.signals.progress.emit(self.item, [
                 (TreeColumn.PROGRESS, "100%"),
                 (TreeColumn.STATUS, "✅"),
-                (TreeColumn.SPEED, "-"),
             ])
             logger.info(f"Download ({self.id}) Encoded HLS image fallback succeeded.")
             return True
@@ -208,7 +205,6 @@ def download_encoded_hls(worker, logger, worker_logger_cls, silent_if_unavailabl
             )
             self.signals.progress.emit(self.item, [
                 (TreeColumn.STATUS, "❌"),
-                (TreeColumn.SPEED, "-"),
             ])
             return False
 
@@ -240,21 +236,6 @@ def download_encoded_hls(worker, logger, worker_logger_cls, silent_if_unavailabl
             playlist_lines.append(stripped)
         playlist_path.write_text("\n".join(playlist_lines) + "\n", encoding="utf-8")
 
-        ydl_headers = {key: value for key, value in headers.items() if key.lower() != "cookie"}
-        ydl_opts = {
-            "logger": worker_logger_cls(self.signals, self.item, self.id, self),
-            "progress_hooks": [self.progress_hook],
-            "noprogress": True,
-            "quiet": True,
-            "warn_when_outdated": False,
-            "overwrites": True,
-            "outtmpl": {"default": str(out_dir / f"{filename_core}.%(ext)s")},
-            "http_headers": ydl_headers,
-        }
-        ffmpeg_exe = installed_or_system_tool("ffmpeg")
-        if ffmpeg_exe:
-            ydl_opts["ffmpeg_location"] = ffmpeg_exe
-
         self.signals.progress.emit(self.item, [
             (TreeColumn.TITLE, title),
             (TreeColumn.STATUS, "⏳"),
@@ -262,8 +243,6 @@ def download_encoded_hls(worker, logger, worker_logger_cls, silent_if_unavailabl
         ])
 
         try:
-            import subprocess
-
             ffmpeg_exe = tool_or_name("ffmpeg")
 
             cmd = [
@@ -297,18 +276,12 @@ def download_encoded_hls(worker, logger, worker_logger_cls, silent_if_unavailabl
                 (TreeColumn.SIZE, f"{out_path.stat().st_size / 1_000_000:.2f} MB"),
                 (TreeColumn.PROGRESS, "100%"),
                 (TreeColumn.STATUS, "✅"),
-                (TreeColumn.SPEED, "-"),
             ])
             logger.info(f"Download ({self.id}) Encoded HLS fallback succeeded using ffmpeg HLS assembly.")
         except Exception as e:
             if self._stop:
                 raise
-            logger.info(f"Download ({self.id}) ffmpeg HLS assembly failed ({e}). Trying rbdownloader HLS download.")
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                run_ytdlp_download(self, ydl, [playlist_path.resolve().as_uri()])
-            if out_path.exists():
-                self._last_saved_path = out_path
-            logger.info(f"Download ({self.id}) Encoded HLS fallback succeeded using rbdownloader local playlist download.")
+            raise Exception(f"ffmpeg HLS assembly failed: {e}") from e
         finally:
             try:
                 playlist_path.unlink(missing_ok=True)
@@ -322,13 +295,11 @@ def download_encoded_hls(worker, logger, worker_logger_cls, silent_if_unavailabl
             logger.info(f"Download ({self.id}) stopped.")
             self.signals.progress.emit(self.item, [
                 (TreeColumn.STATUS, "⚠️"),
-                (TreeColumn.SPEED, "-"),
             ])
             return False
         self._note_403(e)
         logger.error(f"Download ({self.id}) HLS fallback download failed: {e!r}")
         self.signals.progress.emit(self.item, [
             (TreeColumn.STATUS, "❌"),
-            (TreeColumn.SPEED, "-"),
         ])
         return False

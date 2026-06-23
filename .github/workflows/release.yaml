@@ -58,8 +58,7 @@ jobs:
       - name: Build application
         working-directory: ./app
         run: |
-          Copy-Item config.example.toml config.toml
-          pyinstaller --name=RazorbeamDownloader --clean -y app.py --icon ./assets/razorbeam.ico --add-data "config.toml;." --add-data "assets;assets" --noconsole
+          pyinstaller --name=RazorbeamDownloader --clean -y app.py --icon ./assets/razorbeam.ico --add-data "config.example.toml;." --add-data "assets;assets" --noconsole
           Compress-Archive -Path dist/* -DestinationPath ./RazorbeamDownloader-win64.zip
 
       - uses: softprops/action-gh-release@v2

@@ -10,7 +10,13 @@ from booru import is_booru_media_url, media_referer, resolve_full_media_url
 from downloaders.filename import get_unique_path
 from filename_rules import apply_date_format, basic_utc_filename
 from http_client import chrome_media_headers, curl_requests
+from runtime_support import looks_like_http2_stream_failure
 from utils import TreeColumn
+
+try:
+    from curl_cffi.const import CurlHttpVersion
+except Exception:
+    CurlHttpVersion = None
 
 
 DIRECT_MEDIA_EXTENSIONS = (
@@ -73,70 +79,87 @@ def direct_download(worker, fourchan_lock, logger) -> bool:
         ])
 
         direct_lock = fourchan_lock if is_4chan_direct else threading.Lock()
-        with direct_lock:
-            if is_4chan_direct:
-                plural = "s" if worker.sleep_seconds != 1 else ""
-                logger.info(
-                    f"Download ({worker.id}) 4chan direct media detected: "
-                    f"Sleeping {worker.sleep_seconds:g} second{plural} between each download."
+
+        def run_attempt(http_version=None) -> None:
+            request_kwargs = {}
+            if http_version is not None:
+                request_kwargs["http_version"] = http_version
+            with direct_lock:
+                if is_4chan_direct and http_version is None:
+                    plural = "s" if worker.sleep_seconds != 1 else ""
+                    logger.info(
+                        f"Download ({worker.id}) 4chan direct media detected: "
+                        f"Sleeping {worker.sleep_seconds:g} second{plural} between each download."
+                    )
+                    worker._sleep_between_downloads()
+                response_ctx = curl_requests().get(
+                    source_link,
+                    headers=chrome_media_headers(media_referer(source_link) or worker.link),
+                    impersonate="chrome",
+                    stream=True,
+                    timeout=30,
+                    **request_kwargs,
                 )
-                worker._sleep_between_downloads()
-            response_ctx = curl_requests().get(
-                source_link,
-                headers=chrome_media_headers(media_referer(source_link) or worker.link),
-                impersonate="chrome",
-                stream=True,
-                timeout=30,
-            )
-            response_ctx.raise_for_status()
-            worker._set_active_response(response_ctx)
+                response_ctx.raise_for_status()
+                worker._set_active_response(response_ctx)
+
+            try:
+                with open(partial_path, "wb") as out_file:
+                    response = response_ctx
+                    total_size = int(response.headers.get("Content-Length", 0))
+                    downloaded_size = 0
+                    block_size = 1024 * 64
+                    start_time = time.time()
+                    chunks = response.iter_content(chunk_size=block_size)
+
+                    while True:
+                        if worker._stop:
+                            raise Exception("User cancelled download.")
+
+                        try:
+                            buffer = next(chunks)
+                        except StopIteration:
+                            break
+                        if not buffer:
+                            continue
+
+                        downloaded_size += len(buffer)
+                        out_file.write(buffer)
+                        if total_size > 0:
+                            percent_str = f"{(downloaded_size / total_size) * 100:.1f}%"
+                            size_str = (
+                                f"{downloaded_size / 1000:.2f} KB"
+                                if downloaded_size < 1_000_000
+                                else f"{downloaded_size / 1_000_000:.2f} MB"
+                            )
+                        else:
+                            percent_str = "N/A"
+                            size_str = "N/A"
+
+                        elapsed = time.time() - start_time
+                        speed_str = f"{(downloaded_size / elapsed) / 1_000_000:.2f} MB/s" if elapsed > 0 else "N/A"
+                        worker.signals.progress.emit(worker.item, [
+                            (TreeColumn.SIZE, size_str),
+                            (TreeColumn.PROGRESS, percent_str),
+                        ])
+            finally:
+                try:
+                    response_ctx.close()
+                except Exception:
+                    pass
+                worker._clear_active_response()
 
         try:
-            with open(partial_path, "wb") as out_file:
-                response = response_ctx
-                total_size = int(response.headers.get("Content-Length", 0))
-                downloaded_size = 0
-                block_size = 1024 * 64
-                start_time = time.time()
-                chunks = response.iter_content(chunk_size=block_size)
-
-                while True:
-                    if worker._stop:
-                        raise Exception("User cancelled download.")
-
-                    try:
-                        buffer = next(chunks)
-                    except StopIteration:
-                        break
-                    if not buffer:
-                        continue
-
-                    downloaded_size += len(buffer)
-                    out_file.write(buffer)
-                    if total_size > 0:
-                        percent_str = f"{(downloaded_size / total_size) * 100:.1f}%"
-                        size_str = (
-                            f"{total_size / 1000:.2f} KB"
-                            if total_size < 1_000_000
-                            else f"{total_size / 1_000_000:.2f} MB"
-                        )
-                    else:
-                        percent_str = "N/A"
-                        size_str = "N/A"
-
-                    elapsed = time.time() - start_time
-                    speed_str = f"{(downloaded_size / elapsed) / 1_000_000:.2f} MB/s" if elapsed > 0 else "N/A"
-                    worker.signals.progress.emit(worker.item, [
-                        (TreeColumn.SIZE, size_str),
-                        (TreeColumn.PROGRESS, percent_str),
-                        (TreeColumn.SPEED, speed_str),
-                    ])
-        finally:
+            run_attempt()
+        except Exception as e:
+            if worker._stop or CurlHttpVersion is None or not looks_like_http2_stream_failure(e):
+                raise
+            logger.info(f"Download ({worker.id}) Direct download hit HTTP/2 stream error; retrying with HTTP/1.1.")
             try:
-                response_ctx.close()
+                partial_path.unlink(missing_ok=True)
             except Exception:
                 pass
-            worker._clear_active_response()
+            run_attempt(CurlHttpVersion.V1_1)
 
         partial_path.replace(out_path)
         worker._untrack_partial_file(partial_path)
@@ -145,7 +168,6 @@ def direct_download(worker, fourchan_lock, logger) -> bool:
         worker.signals.progress.emit(worker.item, [
             (TreeColumn.PROGRESS, "100%"),
             (TreeColumn.STATUS, "✅"),
-            (TreeColumn.SPEED, "-"),
         ])
         return True
 
@@ -158,12 +180,10 @@ def direct_download(worker, fourchan_lock, logger) -> bool:
             logger.info(f"Direct download stopped for {worker.link}.")
             worker.signals.progress.emit(worker.item, [
                 (TreeColumn.STATUS, "⚠️"),
-                (TreeColumn.SPEED, "-"),
             ])
             return False
         logger.error(f"Direct download failed for {worker.link}: {e}")
         worker.signals.progress.emit(worker.item, [
             (TreeColumn.STATUS, "❌"),
-            (TreeColumn.SPEED, "-"),
         ])
         return False

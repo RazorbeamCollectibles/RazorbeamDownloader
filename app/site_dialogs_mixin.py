@@ -3,8 +3,7 @@ from __future__ import annotations
 import logging
 
 from PySide6 import QtCore, QtWidgets
-from color_theme import progress_bar_stylesheet, ui_color
-from app_ui_builder import DownloadTreeItem
+from color_theme import ui_color
 
 from booru import is_booru_batch_url, is_booru_url
 from fourchan import is_thread_url as is_4chan_thread_url
@@ -12,12 +11,6 @@ from ui.option_widgets import NoWheelComboBox
 from utils import ItemRoles
 
 logger = logging.getLogger(__name__)
-
-
-def instagram_dialog_tools():
-    from ui.dialogs import PrivateInstagramDialog, extract_high_res_instagram_cdn_links
-
-    return PrivateInstagramDialog, extract_high_res_instagram_cdn_links
 
 
 def cookies_required_dialog_cls():
@@ -41,9 +34,7 @@ class SiteDialogsMixin:
 
         browser = dialog.selected_browser()
         self.config["general"]["cookies"] = browser
-        old_blocked = self.dd_cookies.blockSignals(True)
-        self.dd_cookies.setCurrentText(browser)
-        self.dd_cookies.blockSignals(old_blocked)
+        self.set_cookie_combo_value(browser)
         item.setData(0, ItemRoles.CookieRetryAllowedRole, True)
         config = item.data(0, ItemRoles.ConfigRole) or self.config
         config = config.copy()
@@ -249,50 +240,3 @@ class SiteDialogsMixin:
         self.reset_last_clipboard()
         if was_toggled and not value:
             logger.info("4chan remembered download option was untoggled. You can fix it in Options.")
-
-    def handle_private_instagram(self, item, link):
-        PrivateInstagramDialog, extract_high_res_instagram_cdn_links = instagram_dialog_tools()
-        dialog = PrivateInstagramDialog(self, link)
-        if dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted:
-            json_text = dialog.get_json_text()
-            if json_text:
-                try:
-                    urls = extract_high_res_instagram_cdn_links(json_text)
-                    if urls:
-                        path = self.le_path.text()
-                        preset = self.dd_preset.currentText()
-
-                        # Remove the failed top level item
-                        index = self.tw.indexOfTopLevelItem(item)
-                        if index != -1:
-                            self.tw.takeTopLevelItem(index)
-
-                        # Queue direct media URLs
-                        for direct_url in urls:
-                            new_item = DownloadTreeItem(
-                                self.tw, [direct_url, "-", "", "⏳", "-", "-"]
-                            )
-                            pb = QtWidgets.QProgressBar()
-                            pb.setStyleSheet(progress_bar_stylesheet())
-                            pb.setTextVisible(False)
-                            self.tw.setItemWidget(new_item, 2, pb)
-                            for i in range(self.tw.columnCount()):
-                                new_item.setTextAlignment(i, QtCore.Qt.AlignmentFlag.AlignCenter)
-                            new_item.setData(0, ItemRoles.IdRole, self.index)
-                            new_item.setData(0, ItemRoles.LinkRole, direct_url)
-                            new_item.setData(0, ItemRoles.PathRole, path)
-
-                            worker = self.create_download_worker(new_item, self.config, direct_url, path, preset)
-                            if self.cb_autostart.isChecked():
-                                logger.info(f"Queued download ({self.index}) added {direct_url}")
-                                self.queue_worker(self.index, worker, autostart=True)
-                            else:
-                                self.queue_worker(self.index, worker, autostart=False)
-                                logger.info(f"Queued download ({self.index}) added {direct_url}")
-                            self.index += 1
-
-                        logger.info(f"Successfully extracted and queued {len(urls)} direct media link(s) for the private post.")
-                    else:
-                        QtWidgets.QMessageBox.warning(self, "Error", "No media URLs could be extracted from the pasted JSON.")
-                except Exception as e:
-                    QtWidgets.QMessageBox.critical(self, "Error", f"Failed to parse pasted JSON data: {e}")

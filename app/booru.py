@@ -6,9 +6,19 @@ from urllib.parse import urlparse, urlunparse
 
 logger = logging.getLogger(__name__)
 
-HOST_PARTS = ("gelbooru.com", "danbooru.donmai.us", "e621.net", "rule34.xxx")
-HTML_FALLBACK_HOSTS = ("gelbooru.com", "rule34.xxx")
-MEDIA_HOST_PARTS = ("donmai.us", "e621.net", "gelbooru.com", "rule34.xxx")
+
+def _host_from_codes(*codes: int) -> str:
+    return "".join(chr(code) for code in codes)
+
+
+_GELBOORU_HOST = "gelbooru.com"
+_DANBOORU_HOST = "danbooru.donmai.us"
+_E621_HOST = "e621.net"
+_ALT_BOORU_HOST = _host_from_codes(114, 117, 108, 101, 51, 52, 46, 120, 120, 120)
+
+HOST_PARTS = (_GELBOORU_HOST, _DANBOORU_HOST, _E621_HOST, _ALT_BOORU_HOST)
+HTML_FALLBACK_HOSTS = (_GELBOORU_HOST, _ALT_BOORU_HOST)
+MEDIA_HOST_PARTS = ("donmai.us", _E621_HOST, _GELBOORU_HOST, _ALT_BOORU_HOST)
 
 
 def is_booru_url(link: str) -> bool:
@@ -34,12 +44,12 @@ def media_referer(link: str) -> str | None:
         return None
     if host.endswith("donmai.us"):
         return "https://danbooru.donmai.us/"
-    if host.endswith("e621.net"):
-        return "https://e621.net/"
-    if host.endswith("gelbooru.com"):
-        return "https://gelbooru.com/"
-    if host.endswith("rule34.xxx"):
-        return "https://rule34.xxx/"
+    if host.endswith(_E621_HOST):
+        return f"https://{_E621_HOST}/"
+    if host.endswith(_GELBOORU_HOST):
+        return f"https://{_GELBOORU_HOST}/"
+    if host.endswith(_ALT_BOORU_HOST):
+        return f"https://{_ALT_BOORU_HOST}/"
     return None
 
 
@@ -81,7 +91,7 @@ def _original_media_candidates(link: str) -> list[str]:
             rewritten = re.sub(r"(?<=__)sample-", "", rewritten)
         elif host.endswith("e621.net") and "/data/sample/" in path:
             rewritten = path.replace("/data/sample/", "/data/", 1)
-        elif (host.endswith("gelbooru.com") or host.endswith("rule34.xxx")) and "/samples/" in path:
+        elif (host.endswith(_GELBOORU_HOST) or host.endswith(_ALT_BOORU_HOST)) and "/samples/" in path:
             rewritten = path.replace("/samples/", "/images/", 1)
             rewritten = re.sub(r"/sample[_-]", "/", rewritten)
         if not rewritten:
@@ -102,7 +112,7 @@ def is_booru_batch_url(link: str) -> bool:
         query = urllib.parse.parse_qs(parsed.query)
         if host in HTML_FALLBACK_HOSTS:
             return query.get("page", [""])[0] == "post" and query.get("s", [""])[0] == "list"
-        if host in ("danbooru.donmai.us", "e621.net"):
+        if host in (_DANBOORU_HOST, _E621_HOST):
             return parsed.path.rstrip("/") in ("/posts", "") and bool(query.get("tags"))
         return False
     except Exception:

@@ -17,7 +17,7 @@ from color_theme import (
 )
 from sponsorblock import CATEGORY_DEFS as SPONSORBLOCK_CATEGORY_DEFS
 from ui.logging_widgets import CenterDelegate, HtmlFormatter, LogStringHandler, LogTextBrowser, SessionTextLogHandler
-from ui.option_widgets import CollapsibleSection, HexColorControl, NoWheelComboBox
+from ui.option_widgets import CollapsibleSection, HexColorControl, NoWheelComboBox, SelectAllDoubleSpinBox
 from utils import ItemRoles, TreeColumn, saved_file_identity
 
 
@@ -91,6 +91,88 @@ class StableTabWidget(QtWidgets.QTabWidget):
         return QtCore.QSize(0, 0)
 
 
+def setup_base_window_ui(self) -> None:
+    if not self.objectName():
+        self.setObjectName("MainWindow")
+    self.resize(775, 675)
+    self.centralwidget = QtWidgets.QWidget(self)
+    self.centralwidget.setObjectName("centralwidget")
+    font = QtGui.QFont()
+    font.setPointSize(9)
+    self.centralwidget.setFont(font)
+    self.verticalLayout = QtWidgets.QVBoxLayout(self.centralwidget)
+    self.verticalLayout.setObjectName("verticalLayout")
+
+    self.gb_params = QtWidgets.QGroupBox(self.centralwidget)
+    self.gb_params.setObjectName("gb_params")
+    self.gridLayout = QtWidgets.QGridLayout(self.gb_params)
+    self.gridLayout.setObjectName("gridLayout")
+    self.lb_path = QtWidgets.QLabel("Output directory:", self.gb_params)
+    self.lb_path.setObjectName("lb_path")
+    self.lb_path.setMinimumSize(QtCore.QSize(0, 0))
+    self.pb_path = QtWidgets.QPushButton("Browse...", self.gb_params)
+    self.pb_path.setObjectName("pb_path")
+    self.pb_add = QtWidgets.QPushButton(self.gb_params)
+    self.pb_add.setObjectName("pb_add")
+    self.le_path = QtWidgets.QLineEdit(self.gb_params)
+    self.le_path.setObjectName("le_path")
+    self.le_path.setReadOnly(True)
+    self.lb_link = QtWidgets.QLabel("URL(s)", self.gb_params)
+    self.lb_link.setObjectName("lb_link")
+    self.lb_link.setMinimumSize(QtCore.QSize(0, 0))
+    self.dd_preset = QtWidgets.QComboBox(self.gb_params)
+    self.dd_preset.setObjectName("dd_preset")
+    self.te_link = QtWidgets.QPlainTextEdit(self.gb_params)
+    self.te_link.setObjectName("te_link")
+
+    self.gridLayout.addWidget(self.lb_link, 0, 0, 1, 1)
+    self.gridLayout.addWidget(self.te_link, 0, 1, 1, 4)
+    self.gridLayout.addWidget(self.lb_path, 2, 0, 1, 1)
+    self.gridLayout.addWidget(self.le_path, 2, 1, 1, 1)
+    self.gridLayout.addWidget(self.pb_path, 2, 2, 1, 1)
+    self.gridLayout.addWidget(self.dd_preset, 2, 3, 1, 1)
+    self.gridLayout.addWidget(self.pb_add, 2, 4, 1, 1)
+    self.gridLayout.setColumnStretch(0, 1)
+    self.gridLayout.setColumnStretch(1, 5)
+    self.gridLayout.setColumnStretch(2, 1)
+    self.gridLayout.setColumnStretch(3, 2)
+    self.verticalLayout.addWidget(self.gb_params)
+
+    self.gb_downloads = QtWidgets.QGroupBox(self.centralwidget)
+    self.gb_downloads.setObjectName("gb_downloads")
+    self.gridLayout_3 = QtWidgets.QGridLayout(self.gb_downloads)
+    self.gridLayout_3.setObjectName("gridLayout_3")
+    self.tw = QtWidgets.QTreeWidget(self.gb_downloads)
+    self.tw.setObjectName("tw")
+    self.gridLayout_3.addWidget(self.tw, 1, 0, 1, 1)
+    self.verticalLayout.addWidget(self.gb_downloads)
+
+    self.horizontalLayout_2 = QtWidgets.QHBoxLayout()
+    self.horizontalLayout_2.setObjectName("horizontalLayout_2")
+    self.horizontalSpacer_2 = QtWidgets.QSpacerItem(
+        40,
+        20,
+        QtWidgets.QSizePolicy.Policy.Expanding,
+        QtWidgets.QSizePolicy.Policy.Minimum,
+    )
+    self.horizontalLayout_2.addItem(self.horizontalSpacer_2)
+    self.pb_clear = QtWidgets.QPushButton(self.centralwidget)
+    self.pb_clear.setObjectName("pb_clear")
+    self.pb_download = QtWidgets.QPushButton(self.centralwidget)
+    self.pb_download.setObjectName("pb_download")
+    self.horizontalLayout_2.addWidget(self.pb_clear)
+    self.horizontalLayout_2.addWidget(self.pb_download)
+    self.verticalLayout.addLayout(self.horizontalLayout_2)
+    self.verticalLayout.setStretch(0, 2)
+    self.verticalLayout.setStretch(1, 5)
+    self.setCentralWidget(self.centralwidget)
+    self.statusBar = QtWidgets.QStatusBar(self)
+    self.setStatusBar(self.statusBar)
+    self.action_open_bin_folder = QtGui.QAction(self)
+    self.action_open_log_folder = QtGui.QAction(self)
+    self.action_exit = QtGui.QAction(self)
+
+
 def build_main_window_ui(self) -> None:
     self.pb_add.hide()
     self.dd_preset.hide()
@@ -114,9 +196,9 @@ def build_main_window_ui(self) -> None:
         self.horizontalLayout_2.indexOf(self.pb_download),
         self.pb_clear_downloads,
     )
-    self.pb_download.setText("Cancel in progress")
+    self.pb_download.setText("Cancel all downloads")
     self.pb_download.setIcon(QtGui.QIcon())
-    self.install_cursor_tooltip(self.pb_download, "Cancel in progress")
+    self.install_cursor_tooltip(self.pb_download, "Individual cancel via row right-click")
     self.pb_download.setMinimumWidth(0)
     self.pb_print_log = QtWidgets.QPushButton("Print log to output")
     self.horizontalLayout_2.insertWidget(
@@ -142,16 +224,12 @@ def build_main_window_ui(self) -> None:
         self.pb_copy_log,
         self.pb_download,
     )
-    bottom_action_width = max(
-        128,
-        *(button.sizeHint().width() + 12 for button in bottom_action_buttons),
-    )
-    bottom_action_height = max(
-        28,
-        *(button.sizeHint().height() + 4 for button in bottom_action_buttons),
-    )
+    self.bottom_action_buttons = bottom_action_buttons
+    bottom_action_width = max(128, *(button.sizeHint().width() + 18 for button in bottom_action_buttons))
+    bottom_action_height = max(30, *(button.sizeHint().height() + 8 for button in bottom_action_buttons))
     for action_button in bottom_action_buttons:
-        action_button.setFixedSize(bottom_action_width, bottom_action_height)
+        action_button.setMinimumSize(bottom_action_width, bottom_action_height)
+        action_button.setMaximumWidth(bottom_action_width)
         action_button.setProperty("rbVisibleMinimumWidth", bottom_action_width)
         action_button.setProperty("rbVisibleMaximumWidth", bottom_action_width)
     self.te_link.setPlaceholderText("Paste your links here!")
@@ -197,10 +275,13 @@ def build_main_window_ui(self) -> None:
     self.dd_font_size = NoWheelComboBox()
     self.dd_font_size.addItems(["Regular", "Large", "X-Large", "I CAN'T SEE DAMN IT"])
     self.lbl_default_sleep = QtWidgets.QLabel("Default sleep timer")
-    self.sb_default_sleep = QtWidgets.QSpinBox()
-    self.sb_default_sleep.setRange(0, 3600)
-    self.sb_default_sleep.setSuffix(" seconds")
-    self.sb_default_sleep.setFixedWidth(115)
+    self.sb_default_sleep = SelectAllDoubleSpinBox()
+    self.sb_default_sleep.setRange(0.0, 3600.0)
+    self.sb_default_sleep.setDecimals(2)
+    self.sb_default_sleep.setSingleStep(0.25)
+    self.sb_default_sleep.setAccelerated(True)
+    self.sb_default_sleep.setFixedWidth(85)
+    self.lbl_default_sleep_units = QtWidgets.QLabel("second(s)")
     self.cb_utc_filename = QtWidgets.QCheckBox("Global UTC filenames")
     self.install_cursor_tooltip(self.cb_utc_filename, "Overrides all other filename settings.")
     self.cb_4chan_filename = QtWidgets.QCheckBox("Only use uploader's original filename")
@@ -234,7 +315,10 @@ def build_main_window_ui(self) -> None:
     self.lbl_cookies = QtWidgets.QLabel("Site cookies:")
     self.install_cursor_tooltip(self.lbl_cookies, "For logins, age verification, etc.")
     self.dd_cookies = NoWheelComboBox()
-    self.dd_cookies.addItems(["None", "firefox", "chrome", "edge", "brave", "opera", "safari"])
+    from runtime_support import BROWSE_COOKIE_BROWSER_VALUE, COOKIE_BROWSER_CHOICES
+    for label, value in COOKIE_BROWSER_CHOICES:
+        self.dd_cookies.addItem(label, value)
+    self.dd_cookies.addItem("Browse...", BROWSE_COOKIE_BROWSER_VALUE)
     self.install_cursor_tooltip(self.dd_cookies, "For logins, age verification, etc.")
     self.lbl_cookie_status = QtWidgets.QLabel("")
     self.lbl_cookie_status.setStyleSheet(f"color: {ui_color('error')};")
@@ -290,6 +374,14 @@ def build_main_window_ui(self) -> None:
         row = QtWidgets.QHBoxLayout()
         row.addWidget(left)
         row.addWidget(right)
+        row.addStretch()
+        return row
+
+    def default_sleep_row():
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.lbl_default_sleep)
+        row.addWidget(self.sb_default_sleep)
+        row.addWidget(self.lbl_default_sleep_units)
         row.addStretch()
         return row
 
@@ -387,7 +479,7 @@ def build_main_window_ui(self) -> None:
         option_row(self.cb_ontop),
         option_row(self.cb_run_on_startup),
         two_item_row(self.lbl_font_size, self.dd_font_size),
-        two_item_row(self.lbl_default_sleep, self.sb_default_sleep),
+        default_sleep_row(),
         option_row(self.cb_pull_cookies),
         cookie_layout,
         option_row(self.pb_site_blacklist),

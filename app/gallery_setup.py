@@ -21,6 +21,7 @@ class GallerySiteFlags:
     is_reddit: bool
     is_instagram: bool
     is_twitter: bool
+    is_redgifs: bool
     is_4chan_thread: bool
     is_booru: bool
 
@@ -36,6 +37,7 @@ def site_flags(link: str) -> GallerySiteFlags:
         is_reddit="i.redd.it" in link_lower or "preview.redd.it" in link_lower,
         is_instagram="instagram.com" in link_lower,
         is_twitter=is_twitter_url(link),
+        is_redgifs="redgifs.com" in link_lower,
         is_4chan_thread=is_4chan_thread_url(link),
         is_booru=is_booru_url(link),
     )
@@ -92,6 +94,11 @@ def configure_sleep(gdl_config, flags: GallerySiteFlags, sleep_seconds: float, w
         gdl_config.set(("extractor", "instagram"), "sleep-request", sleep_seconds)
         gdl_config.set(("extractor", "instagram"), "sleep-extractor", sleep_seconds)
         logger.info(f"Download ({worker_id}) Instagram batch detected: Sleeping {sleep_seconds:g} second{suffix} between each download.")
+    elif flags.is_redgifs:
+        gdl_config.set(("extractor", "redgifs"), "sleep", sleep_seconds)
+        gdl_config.set(("extractor", "redgifs"), "sleep-request", sleep_seconds)
+        gdl_config.set(("extractor", "redgifs"), "sleep-extractor", sleep_seconds)
+        logger.info(f"Download ({worker_id}) Redgifs batch detected: Sleeping {sleep_seconds:g} second{suffix} between each download.")
 
 
 def filename_template(config: dict, flags: GallerySiteFlags) -> str:

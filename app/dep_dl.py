@@ -174,7 +174,7 @@ class DepWorker(QThread):
             self.missing.append((url, target_path))
 
     def _check_python_dependencies(self):
-        package_names = ("yt_dlp", "yt_dlp_ejs", "gallery_dl", "curl_cffi", "PIL")
+        package_names = ("yt_dlp", "yt_dlp_ejs", "gallery_dl", "curl_cffi", "PIL", "playwright")
         python_deps_dir = ensure_python_deps_path()
 
         for package_name in package_names:
@@ -189,6 +189,15 @@ class DepWorker(QThread):
                 self.python_needed = True
         except OSError:
             self.python_needed = True
+
+    @staticmethod
+    def _missing_python_packages(python_deps_dir: Path) -> list[str]:
+        package_names = ("yt_dlp", "yt_dlp_ejs", "gallery_dl", "curl_cffi", "PIL", "playwright")
+        return [
+            package_name
+            for package_name in package_names
+            if not (python_deps_dir / package_name).exists()
+        ]
 
     @staticmethod
     def _yt_dlp_metadata(python_deps_dir: Path) -> tuple[str, str]:
@@ -240,9 +249,16 @@ class DepWorker(QThread):
         target_dir = self._new_python_target("official")
         target_dir.mkdir(parents=True, exist_ok=True)
         self._emit_dependency_notice()
-        specs = ("yt-dlp[default,curl-cffi]", "gallery-dl", "curl-cffi", "pillow")
+        specs = ("yt-dlp[default,curl-cffi]", "gallery-dl", "curl-cffi", "pillow", "playwright")
+        dependency_labels = (
+            ("nightly yt-dlp", ("yt-dlp", "yt_dlp", "yt-dlp[default,curl-cffi]")),
+            ("gallery-dl", ("gallery-dl", "gallery_dl")),
+            ("curl-cffi", ("curl-cffi", "curl_cffi")),
+            ("pillow", ("pillow", "PIL")),
+            ("playwright", ("playwright",)),
+        )
 
-        self.progress.emit("Updating Python dependencies via pip: nightly yt-dlp, gallery-dl, curl-cffi, pillow")
+        self.progress.emit("Updating Python dependencies via pip: nightly yt-dlp, gallery-dl, curl-cffi, pillow, playwright")
         try:
             self._active_process = sp.Popen(
                 [
@@ -265,13 +281,40 @@ class DepWorker(QThread):
             last_progress_bucket = -5
             install_packages = []
             install_bucket = 0
+            active_dependency_index = 0
+            dependency_buckets = {label: -5 for label, _ in dependency_labels}
             stream_done = False
             finalizing_announced = False
             pip_success_seen_at = None
+            pip_success_after_stall = False
+
+            def emit_dependency_progress(label: str, bucket: int) -> None:
+                bucket = max(0, min(100, (int(bucket) // 5) * 5))
+                if bucket <= dependency_buckets.get(label, -5):
+                    return
+                dependency_buckets[label] = bucket
+                self.progress.emit(f"Updating Python dependency: {label} {bucket}%")
+
+            def activate_dependency_from_line(line_text: str) -> str:
+                nonlocal active_dependency_index
+                lowered = line_text.lower()
+                for index, (label, markers) in enumerate(dependency_labels):
+                    if any(marker.lower() in lowered for marker in markers):
+                        active_dependency_index = index
+                        emit_dependency_progress(label, 0)
+                        return label
+                return dependency_labels[active_dependency_index][0]
+
+            for label, _ in dependency_labels:
+                emit_dependency_progress(label, 0)
+
             while True:
                 try:
                     raw_line = line_queue.get(timeout=1.0)
                 except queue.Empty:
+                    active_label = dependency_labels[active_dependency_index][0]
+                    if self._active_process.poll() is None and dependency_buckets.get(active_label, 0) < 95:
+                        emit_dependency_progress(active_label, dependency_buckets.get(active_label, 0) + 5)
                     if install_packages and self._active_process.poll() is None and install_bucket < 95:
                         install_bucket = min(95, install_bucket + 5)
                         index = min(
@@ -286,9 +329,21 @@ class DepWorker(QThread):
                         elapsed = int(time.monotonic() - pip_success_seen_at)
                         if elapsed and elapsed % 10 == 0:
                             self.progress.emit("Installing Python dependencies via pip: finalizing...")
-                        if elapsed > 60:
-                            self._active_process.kill()
-                            raise TimeoutError("pip reported success but did not exit within 60 seconds")
+                        if elapsed > 8:
+                            self.progress.emit(
+                                "Installing Python dependencies via pip: finalizer did not exit after success; validating installed packages..."
+                            )
+                            try:
+                                self._active_process.terminate()
+                                self._active_process.wait(timeout=5)
+                            except Exception:
+                                try:
+                                    self._active_process.kill()
+                                    self._active_process.wait(timeout=5)
+                                except Exception:
+                                    pass
+                            pip_success_after_stall = True
+                            break
                     continue
                 if raw_line is None:
                     stream_done = True
@@ -299,6 +354,7 @@ class DepWorker(QThread):
                 if not line:
                     continue
                 output_lines.append(line)
+                active_label = activate_dependency_from_line(line)
                 progress_match = re.search(r"Progress\s+(\d+)\s+of\s+(\d+)", line, re.IGNORECASE)
                 if progress_match:
                     downloaded = int(progress_match.group(1))
@@ -308,13 +364,21 @@ class DepWorker(QThread):
                         if bucket >= last_progress_bucket + 5 or bucket == 100:
                             last_progress_bucket = bucket
                             self.progress.emit(f"Downloading Python dependencies via pip: {bucket}%")
+                            emit_dependency_progress(active_label, bucket)
                     continue
-                if line.startswith((
+                if line.startswith("Successfully installed "):
+                    for label, _ in dependency_labels:
+                        emit_dependency_progress(label, 100)
+                    if install_packages:
+                        self.progress.emit("Installing Python dependencies via pip: 95% (finalizing)")
+                        install_packages = []
+                        finalizing_announced = True
+                    pip_success_seen_at = time.monotonic()
+                elif line.startswith((
                     "Collecting ",
                     "Using cached ",
                     "Downloading ",
                     "Installing collected packages:",
-                    "Successfully installed ",
                     "Requirement already satisfied:",
                 )):
                     self.progress.emit(f"pip: {line}")
@@ -331,27 +395,36 @@ class DepWorker(QThread):
                             self.progress.emit(
                                 f"Installing Python dependencies via pip: 0% ({install_packages[0]})"
                             )
-                    elif line.startswith("Successfully installed "):
-                        if install_packages:
-                            self.progress.emit("Installing Python dependencies via pip: 95% (finalizing)")
-                            install_packages = []
-                            finalizing_announced = True
-                        pip_success_seen_at = time.monotonic()
                 if stream_done and self._active_process.poll() is not None:
                     break
             if not finalizing_announced:
                 self.progress.emit("Installing Python dependencies via pip: 95% (finalizing)")
             try:
-                self._active_process.wait(timeout=60)
+                if self._active_process.poll() is None:
+                    self._active_process.wait(timeout=10)
             except sp.TimeoutExpired as e:
-                self._active_process.kill()
-                self._active_process.wait(timeout=10)
-                raise TimeoutError("pip did not exit after dependency installation") from e
+                if pip_success_seen_at:
+                    self.progress.emit(
+                        "Installing Python dependencies via pip: finalizer timed out after success; validating installed packages..."
+                    )
+                    self._active_process.kill()
+                    self._active_process.wait(timeout=10)
+                    pip_success_after_stall = True
+                else:
+                    self._active_process.kill()
+                    self._active_process.wait(timeout=10)
+                    raise TimeoutError("pip did not exit after dependency installation") from e
             p = self._active_process
             self._active_process = None
-            if p.returncode == 0:
+            if p.returncode == 0 or pip_success_after_stall:
                 self.progress.emit("Installing Python dependencies via pip: 100%")
                 self.progress.emit("Validating Python dependency slot...")
+                missing_packages = self._missing_python_packages(target_dir)
+                if missing_packages:
+                    raise RuntimeError(
+                        "Python dependency validation failed; missing "
+                        + ", ".join(missing_packages)
+                    )
                 reset_python_deps_dir_cache()
                 ensure_python_deps_path()
                 reset_downloaded_dependency_modules()

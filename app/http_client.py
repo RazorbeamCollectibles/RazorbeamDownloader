@@ -8,6 +8,7 @@ CHROME_USER_AGENT = (
 )
 
 _COOKIE_JAR_CACHE = {}
+_COOKIE_FILE_JAR_CACHE = {}
 _COOKIE_WARNING_CACHE = set()
 _CURL_REQUESTS = None
 
@@ -54,6 +55,10 @@ def browser_cookie_header(config: dict, url: str, *, worker_id: int | None = Non
     if cookie_browser == "None":
         return None, None
     try:
+        cookie_jar = _stored_cookie_file_jar(cookie_browser)
+        if cookie_jar is not None:
+            cookie_header = _cookie_header_from_jar(cookie_jar, url)
+            return cookie_header or None, cookie_jar
         cookie_jar = _browser_cookie_jar(cookie_browser)
         cookie_header = cookie_jar.get_cookie_header(url)
         return cookie_header or None, cookie_jar
@@ -79,3 +84,34 @@ def _browser_cookie_jar(cookie_browser: str):
 
         _COOKIE_JAR_CACHE[cookie_browser] = extract_cookies_from_browser(cookie_browser)
     return _COOKIE_JAR_CACHE[cookie_browser]
+
+
+def _stored_cookie_file_jar(cookie_browser: str):
+    try:
+        from http.cookiejar import MozillaCookieJar
+        from runtime_support import stored_cookie_file
+
+        cookie_file = stored_cookie_file(cookie_browser)
+        if not cookie_file:
+            return None
+        stat = cookie_file.stat()
+        cache_key = (str(cookie_file), stat.st_mtime_ns, stat.st_size)
+        if cache_key not in _COOKIE_FILE_JAR_CACHE:
+            jar = MozillaCookieJar(str(cookie_file))
+            jar.load(ignore_discard=True, ignore_expires=True)
+            _COOKIE_FILE_JAR_CACHE.clear()
+            _COOKIE_FILE_JAR_CACHE[cache_key] = jar
+        return _COOKIE_FILE_JAR_CACHE[cache_key]
+    except Exception:
+        return None
+
+
+def _cookie_header_from_jar(cookie_jar, url: str) -> str | None:
+    try:
+        from urllib.request import Request
+
+        request = Request(url)
+        cookie_jar.add_cookie_header(request)
+        return request.get_header("Cookie")
+    except Exception:
+        return None

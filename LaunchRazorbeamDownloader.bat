@@ -91,6 +91,10 @@ goto :failed
 :python_found
 echo Selected Python command: %PYTHON%
 echo Selected windowed Python command: %PYTHONW%
+
+%PYTHON% "scripts\runtime_stamp.py" check >nul 2>nul
+if not errorlevel 1 goto :launch
+
 %PYTHON% -c "import sys, site; print('Python executable:', sys.executable); print('Python version:', sys.version.replace(chr(10), ' ')); print('User site:', site.getusersitepackages()); print('sys.path[0]:', sys.path[0] if sys.path else '')"
 if errorlevel 1 (
     call :write_failure PYTHON_INFO_FAILED "Selected Python failed while printing runtime information."
@@ -124,6 +128,7 @@ if errorlevel 1 (
     call :write_failure RUNTIME_VERIFY_FAILED "Runtime packages installed but import verification failed."
     goto :failed
 )
+%PYTHON% "scripts\runtime_stamp.py" write
 
 echo Razorbeam Downloader will install downloaded dependencies to:
 echo %LOCALAPPDATA%\RazorbeamDownloader\dependencies

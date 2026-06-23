@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import os
+import re
+import time
 from pathlib import Path
 from urllib.parse import urlparse
 
 from booru import media_mode as get_booru_media_mode
-from cancellation_runtime import gallery_download_context
+from cancellation_runtime import fixed_internal_sleep_context, gallery_download_context
 from fourchan import count_thread_media as count_4chan_thread_media
 from gallery_files import remove_duplicate_files as remove_duplicate_gallery_files
+from gallery_files import remove_duplicate_files_against_directory as remove_duplicate_gallery_files_against_directory
 from gallery_files import rename_numbered_gallery_files
 from gallery_job import GalleryTrackingContext, create_tracking_job
 from gallery_results import final_updates as gallery_final_updates
@@ -20,11 +24,88 @@ from gallery_setup import site_flags as gallery_site_flags
 from gallery_state import GalleryRunState
 from gallery_runtime import GalleryQuietContext
 from instagram import count_media_from_url as count_instagram_media_from_url
+from instagram import discover_profile_highlight_urls as discover_instagram_profile_highlight_urls
 from instagram import extraction_url as instagram_extraction_url
+from instagram import is_highlight_url as is_instagram_highlight_url
+from instagram import is_profile_url as is_instagram_profile_url
 from instagram import is_reel_url as is_instagram_reel_url
 from instagram import privacy_status as instagram_privacy_status
 from output_leases import CATBOX_TRANSFERS, catbox_url_key
 from utils import TreeColumn
+
+
+# ------------------------------------------------------------------
+def _snapshot_existing_output_files(directory: str | Path) -> set[Path]:
+    try:
+        root = Path(directory)
+        if not root.is_dir():
+            return set()
+        existing = set()
+        for path in root.iterdir():
+            try:
+                if path.is_file() and not path.name.endswith(".part"):
+                    existing.add(path.resolve())
+            except OSError:
+                existing.add(path.absolute())
+        return existing
+    except OSError:
+        return set()
+
+
+def _normalize_windows_path(path_text: str) -> Path:
+    path_text = str(path_text or "")
+    if path_text.startswith("\\\\?\\"):
+        path_text = path_text[4:]
+    return Path(path_text)
+
+
+def _recover_twitter_finalize_paths(worker, logger, part_path: Path | None, final_path: Path | None) -> bool:
+    if not part_path or not final_path:
+        return False
+
+    logger.info(f"Download ({worker.id}) Twitter gallery finalize locked; recovering intended output filename.")
+    worker._track_partial_file(part_path)
+    for _attempt in range(12):
+        if worker._stop:
+            return False
+        if final_path.is_file():
+            worker._untrack_partial_file(part_path)
+            worker._created_files.append(final_path)
+            worker._last_saved_path = final_path
+            logger.info(f"Download ({worker.id}) Twitter gallery output recovered: {final_path.name}")
+            return True
+        if part_path.is_file():
+            try:
+                os.replace(part_path, final_path)
+                worker._untrack_partial_file(part_path)
+                worker._created_files.append(final_path)
+                worker._last_saved_path = final_path
+                logger.info(f"Download ({worker.id}) Twitter gallery output recovered: {final_path.name}")
+                return True
+            except PermissionError:
+                with fixed_internal_sleep_context():
+                    time.sleep(0.25)
+                continue
+            except OSError:
+                break
+        with fixed_internal_sleep_context():
+            time.sleep(0.25)
+
+    worker._gallery_finalize_blocked = True
+    logger.warning(
+        f"Download ({worker.id}) Twitter gallery output is still locked; "
+        "native fallback skipped to avoid duplicate files."
+    )
+    return False
+
+
+def _recover_twitter_finalize_lock(worker, logger, detail: str) -> bool:
+    if "WinError 32" not in detail or ".part" not in detail:
+        return False
+    paths = [_normalize_windows_path(path) for path in re.findall(r"'([^']+)'", detail)]
+    part_path = next((path for path in paths if path.name.endswith(".part")), None)
+    final_path = next((path for path in paths if not path.name.endswith(".part")), None)
+    return _recover_twitter_finalize_paths(worker, logger, part_path, final_path)
 
 
 # ------------------------------------------------------------------
@@ -45,6 +126,7 @@ def fallback_gallery_dl(worker, logger, gallery_lock) -> bool:
     if preclaimed_catbox_lease and preclaimed_catbox_lease.skip:
         return not self._stop
 
+    flags = None
     while not gallery_lock.acquire(timeout=0.1):
         if self._stop:
             logger.info(f"Download ({self.id}) stopped.")
@@ -56,7 +138,8 @@ def fallback_gallery_dl(worker, logger, gallery_lock) -> bool:
         flags = gallery_site_flags(self.link)
         is_instagram = flags.is_instagram
         instagram_private = instagram_privacy_status(self.link) is True if is_instagram else False
-        if not is_instagram or instagram_private or self._cookie_retry_allowed:
+        cookie_browser = self.config["general"].get("cookies", "None")
+        if not is_instagram or instagram_private or self._cookie_retry_allowed or cookie_browser != "None":
             configure_gallery_cookies(gdl_config, self.config)
         configure_gallery_twitter(gdl_config, flags)
 
@@ -88,7 +171,7 @@ def fallback_gallery_dl(worker, logger, gallery_lock) -> bool:
             total_expected = count_instagram_media_from_url(self.link)
         else:
             total_expected = None
-        gallery_state = GalleryRunState()
+        gallery_state = GalleryRunState(_snapshot_existing_output_files(self.path))
         instagram_path = urlparse(instagram_extraction_url(self.link)).path.lower().rstrip("/")
         is_instagram_collection = is_instagram and not (
             instagram_path.startswith("/p/")
@@ -116,8 +199,46 @@ def fallback_gallery_dl(worker, logger, gallery_lock) -> bool:
 
         extraction_link = instagram_extraction_url(self.link) if is_instagram else self.link
         dl = create_tracking_job(gdl_job.DownloadJob, extraction_link, tracking_context)
+        primary_error = None
         with GalleryQuietContext(suppress_twitter_chatter=is_twitter), gallery_download_context(self):
-            dl.run()
+            instagram_profile = (
+                is_instagram
+                and is_instagram_profile_url(self.link)
+                and not is_instagram_highlight_url(self.link)
+            )
+            try:
+                dl.run()
+            except Exception as e:
+                if not instagram_profile:
+                    raise
+                primary_error = e
+                logger.info(f"Download ({self.id}) Instagram profile extraction did not complete; checking highlights.")
+
+            if instagram_profile and not self._stop:
+                logger.info(f"Download ({self.id}) Checking Instagram profile highlights.")
+                highlight_urls = discover_instagram_profile_highlight_urls(
+                    self.link,
+                    self.config,
+                    worker_id=self.id,
+                )
+                if highlight_urls:
+                    logger.info(f"Download ({self.id}) Instagram profile highlights detected: {len(highlight_urls)}.")
+                    for highlight_url in highlight_urls:
+                        if self._stop:
+                            break
+                        logger.info(f"Download ({self.id}) Attempting Instagram highlight extraction: {highlight_url}")
+                        highlight_job = create_tracking_job(gdl_job.DownloadJob, highlight_url, tracking_context)
+                        try:
+                            highlight_job.run()
+                        except Exception as e:
+                            if self._stop:
+                                break
+                            logger.info(f"Download ({self.id}) Instagram highlight extraction failed: {e}")
+                else:
+                    logger.info(f"Download ({self.id}) Instagram profile highlights detected: 0.")
+
+        if primary_error and not gallery_state.downloaded and not self._stop:
+            raise primary_error
 
         if self._catbox_duplicate:
             return False
@@ -127,7 +248,14 @@ def fallback_gallery_dl(worker, logger, gallery_lock) -> bool:
 
         if gallery_state.downloaded:
             new_files = gallery_state.current_created_files()
-            if not is_instagram:
+            if is_instagram:
+                removed = remove_duplicate_gallery_files_against_directory(
+                    gallery_state.newly_created_files(),
+                    worker_id=self.id,
+                )
+                if removed:
+                    self._created_files = [path for path in self._created_files if Path(path).exists()]
+            else:
                 removed = remove_duplicate_gallery_files(new_files, worker_id=self.id)
                 if removed:
                     self._created_files = [path for path in self._created_files if Path(path).exists()]
@@ -137,7 +265,6 @@ def fallback_gallery_dl(worker, logger, gallery_lock) -> bool:
                 logger.error(f"Download ({self.id}) gallery-dl did not create a downloadable file.")
                 self.signals.progress.emit(self.item, [
                     (TreeColumn.STATUS, "❌"),
-                    (TreeColumn.SPEED, "-"),
                 ])
                 return False
 
@@ -148,7 +275,6 @@ def fallback_gallery_dl(worker, logger, gallery_lock) -> bool:
                     logger.error(f"Download ({self.id}) Twitter GIF conversion did not create a downloadable file.")
                     self.signals.progress.emit(self.item, [
                         (TreeColumn.STATUS, "❌"),
-                        (TreeColumn.SPEED, "-"),
                     ])
                     return False
             if is_instagram and count > 1:
@@ -165,6 +291,13 @@ def fallback_gallery_dl(worker, logger, gallery_lock) -> bool:
             ))
             return True
         else:
+            if self._gallery_finalize_blocked and _recover_twitter_finalize_paths(
+                self,
+                logger,
+                self._gallery_finalize_part_path,
+                self._gallery_finalize_final_path,
+            ):
+                return True
             logger.info(f"Download ({self.id}) gallery-dl extractor method failed; no downloadable media returned.")
             return False
 
@@ -175,6 +308,8 @@ def fallback_gallery_dl(worker, logger, gallery_lock) -> bool:
             logger.info(f"Download ({self.id}) stopped.")
             return False
         detail = str(e) if str(e) and str(e) != "None" else "no downloadable media returned"
+        if flags and flags.is_twitter and _recover_twitter_finalize_lock(self, logger, detail):
+            return True
         logger.error(f"Download ({self.id}) gallery-dl failed: {detail}")
         return False
     finally:

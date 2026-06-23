@@ -2,6 +2,7 @@ import html as html_lib
 import logging
 import os
 import re
+import subprocess
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -56,12 +57,15 @@ class HtmlFormatter(logging.Formatter):
 
         protected_filenames = []
 
-        def protect_filename(match):
-            protected_filenames.append(match.group("filename"))
+        def protect_filename(match, wrap=True):
+            protected_filenames.append((match.group("filename"), wrap))
             return f"__RAZORBEAM_OUTPUT_FILENAME_{len(protected_filenames) - 1}__"
 
         def protect_completed_filename(match):
-            return f"{match.group('prefix')}{protect_filename(match)}"
+            return f"{match.group('prefix')}{protect_filename(match, True)}"
+
+        def protect_inline_filename(match):
+            return f"{match.group('prefix')}{protect_filename(match, False)}{match.groupdict().get('suffix', '')}"
 
         protected_message = re.sub(
             r'(?P<prefix>Download \(\d+\) )\((?P<filename>.+)\)(?= finished\.$)',
@@ -71,6 +75,26 @@ class HtmlFormatter(logging.Formatter):
         protected_message = re.sub(
             r'(?P<prefix>^Download \(\d+\) )\((?P<filename>.+)\)(?= (?:no longer in output folder|restored to output folder)\.)',
             protect_completed_filename,
+            protected_message,
+        )
+        protected_message = re.sub(
+            r'(?P<prefix>Saved batch component(?: \d+/\d+)?: )(?P<filename>.+)$',
+            protect_inline_filename,
+            protected_message,
+        )
+        protected_message = re.sub(
+            r'(?P<prefix>Batch component already present: ")(?P<filename>.+?)(?P<suffix>" Skipping\.\.\.)$',
+            protect_inline_filename,
+            protected_message,
+        )
+        protected_message = re.sub(
+            r'(?P<prefix>Removed duplicate media file: )(?P<filename>.+)$',
+            protect_inline_filename,
+            protected_message,
+        )
+        protected_message = re.sub(
+            r'(?P<prefix>Preview frame check started for )(?P<filename>.+?)(?P<suffix>\.)$',
+            protect_inline_filename,
             protected_message,
         )
 
@@ -86,12 +110,19 @@ class HtmlFormatter(logging.Formatter):
                 (r'(?i:\bFailed\b)', error_color),
                 (r'(?i:\bunable\b)', error_color),
                 (r'(?i:\bincomplete\b)', error_color),
+                (r'(?i:\brejected\b)', error_color),
+                (r'(?i:\bnot found\b)', error_color),
                 (r'\bALERT:', alert_color),
                 (r'(?i:this program does not have permission)', alert_color),
                 (r'(?i:SponsorBlock)', alert_color),
                 (r'(?i:\bSkipping\b)', alert_color),
                 (r'(?i:continuing\.\.\.)', alert_color),
                 (r'(?i:\bhanded off\b)', alert_color),
+                (r'(?i:\btesting\b)', alert_color),
+                (r'(?i:\breplacing\b)', alert_color),
+                (r'(?i:\bretrying\b)', alert_color),
+                (r'(?i:\bresuming\b)', alert_color),
+                (r'(?i:shorter than expected)', alert_color),
                 (r'(?i:\bmove\b)', alert_color),
                 (r'(?i:\bsleep(?:ing)?\b)', alert_color),
                 (r'(?i:\bupdate successful\b)', success_color),
@@ -100,7 +131,7 @@ class HtmlFormatter(logging.Formatter):
                 (r'(?i:\bdelete\b)', error_color),
                 (r'(?i:\binstalling\b)', alert_color),
                 (r'(?i:\b(updating|update)\b)', alert_color),
-                (r'(?i:\b(installed|updated|successfully|successful|succeeded|finished|completed|retrieved)\b)', success_color),
+                (r'(?i:\b(installed|updated|successfully|successful|succeeded|finished|complete|completed|retrieved|detected|found)\b)', success_color),
                 (r'(?i:\brestored\b)', success_color),
                 (r'(?i:\baccepted\b)', success_color),
                 (r'(?i:\benabled\b)', success_color),
@@ -200,6 +231,21 @@ class HtmlFormatter(logging.Formatter):
             if normalized.startswith("\\\\?\\"):
                 return display_path
             trailing = ""
+            for phrase in (
+                " has already been downloaded",
+                " already been downloaded",
+            ):
+                index = normalized.lower().find(phrase.lower())
+                if index >= 0:
+                    trailing = normalized[index:] + trailing
+                    normalized = normalized[:index]
+                    break
+            if (
+                "already been downloaded" in record.message.lower()
+                and normalized.lower().endswith(" has ")
+            ):
+                trailing = normalized[-5:] + trailing
+                normalized = normalized[:-5]
             while normalized and normalized[-1] in ".,;)]'\"":
                 trailing = normalized[-1] + trailing
                 normalized = normalized[:-1]
@@ -216,10 +262,11 @@ class HtmlFormatter(logging.Formatter):
             replace_local_path,
             msg,
         )
-        for i, filename in enumerate(protected_filenames):
+        for i, (filename, wrap) in enumerate(protected_filenames):
+            display_name = f"({filename})" if wrap else filename
             msg = msg.replace(
                 f"__RAZORBEAM_OUTPUT_FILENAME_{i}__",
-                f'</font><font color="{log_color("metadata")}">({html_lib.escape(filename)})</font><font color="{text_color}">',
+                f'</font><font color="{log_color("metadata")}">{html_lib.escape(display_name)}</font><font color="{text_color}">',
             )
         
         html = (
@@ -245,6 +292,65 @@ class LogStringHandler(logging.Handler, QtCore.QObject):
         logging.Handler.__init__(self)
         QtCore.QObject.__init__(self)
         self.records = []
+        self._segmented_progress = {}
+
+    def _summarize_segmented_proxy_message(self, message):
+        if "Segmented proxy" not in message:
+            return message
+        prefix_match = re.match(r"^(Download \(\d+\) )", message)
+        prefix = prefix_match.group(1) if prefix_match else ""
+        body = re.sub(r"^Download \(\d+\) ", "", message)
+        rules = (
+            (r"manifest detected\. Testing|manifest candidate rejected", "Segmented proxy: testing manifests..."),
+            (r"page selected-id URL samples|selected manifest body snippet|selected manifest references|linked asset references", "Segmented proxy: scanning page data..."),
+            (r"exact chunk candidates|inferred \d+ exact chunk sequence|discovered init segment|chunk sequence detected|chunk init URL|first chunk URL|init segment unavailable|chunk sequence rejected", "Segmented proxy: testing media chunks..."),
+            (r"CDP saw request|browser capture|automatic network capture", "Segmented proxy: scanning browser network..."),
+            (r"media candidate detected|media candidate rejected by|media candidate accepted", "Segmented proxy: testing media candidates..."),
+        )
+        for pattern, summary in rules:
+            if re.search(pattern, body, re.I):
+                progress_key = f"{prefix}{summary}"
+                previous = self._segmented_progress.get(progress_key, 0)
+                current = min(95, previous + 5)
+                if current == previous:
+                    return None
+                self._segmented_progress[progress_key] = current
+                return f"{prefix}{summary} {current}%"
+        return message
+
+    @staticmethod
+    def _truncate_filename(filename, limit=72):
+        filename = str(filename or "")
+        if len(filename) <= limit:
+            return filename
+        stem, dot, suffix = filename.rpartition(".")
+        suffix_text = f".{suffix}" if dot and suffix else ""
+        keep = max(12, limit - len(suffix_text) - 3)
+        return f"{filename[:keep].rstrip()}...{suffix_text}"
+
+    def _summarize_visible_message(self, message):
+        lower = message.lower()
+        if "traceback (most recent call last)" in lower and "gallery_dl" in lower:
+            if "instagram" in lower and ("authrequired" in lower or "authenticated cookies" in lower):
+                return "Instagram requires authenticated browser cookies."
+            return "Extractor traceback suppressed in visible log. Print log to output for details."
+
+        preview_match = re.match(
+            r"^(Download \(\d+\) )Preview frame: replacing first frame with frame from .+$",
+            message,
+        )
+        if preview_match:
+            return f"{preview_match.group(1)}Replacing first frame to avoid black thumbnail..."
+
+        batch_match = re.match(r"^(Download \(\d+\) Saved batch component(?: \d+/\d+)?: )(.+)$", message)
+        if batch_match:
+            return f"{batch_match.group(1)}{self._truncate_filename(batch_match.group(2))}"
+
+        check_match = re.match(r"^(Download \(\d+\) Preview frame check started for )(.+)(\.)$", message)
+        if check_match:
+            return f"{check_match.group(1)}{self._truncate_filename(check_match.group(2))}{check_match.group(3)}"
+
+        return message
 
     def emit(self, record):
         message = record.getMessage()
@@ -255,6 +361,16 @@ class LogStringHandler(logging.Handler, QtCore.QObject):
         if "googlevideo.com" in message or "manifest.googlevideo.com" in message:
             return
         display_record = logging.makeLogRecord(record.__dict__.copy())
+        visible_message = self._summarize_segmented_proxy_message(message)
+        if visible_message is None:
+            return
+        visible_message = self._summarize_visible_message(visible_message)
+        if visible_message != message:
+            display_record.msg = visible_message
+            display_record.args = ()
+            display_record.exc_info = None
+            display_record.exc_text = None
+            message = visible_message
         if len(message) > self.VISIBLE_MESSAGE_LIMIT:
             display_record.msg = (
                 message[: self.VISIBLE_MESSAGE_LIMIT].rstrip()
@@ -295,8 +411,46 @@ class LogTextBrowser(QtWidgets.QTextBrowser):
         self.setOpenLinks(False)
         self.setOpenExternalLinks(False)
 
+    def _should_auto_scroll(self):
+        bar = self.verticalScrollBar()
+        return bar.value() >= bar.maximum() - 8
+
+    def _scroll_to_bottom(self):
+        bar = self.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
     def appendHtml(self, html):
+        should_scroll = self._should_auto_scroll()
         self.append(html)
+        if should_scroll:
+            QtCore.QTimer.singleShot(0, self._scroll_to_bottom)
+
+    def contextMenuEvent(self, event):
+        menu = self.createStandardContextMenu(event.pos())
+        url = QtCore.QUrl(self.anchorAt(event.pos()))
+        if url.isLocalFile():
+            path = os.path.normpath(url.toLocalFile())
+            if path:
+                menu.addSeparator()
+                action = menu.addAction("Open file location")
+                action.triggered.connect(lambda _checked=False, p=path: self.open_file_location(p))
+        menu.exec(event.globalPos())
+
+    def open_file_location(self, path):
+        if not path:
+            return
+        if os.path.isdir(path):
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(path))
+            return
+        folder = os.path.dirname(path)
+        if os.path.exists(path):
+            try:
+                subprocess.Popen(["explorer", "/select,", path])
+                return
+            except Exception:
+                pass
+        if folder and os.path.isdir(folder):
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(folder))
 
     def mouseDoubleClickEvent(self, event):
         url = self.anchorAt(event.position().toPoint())

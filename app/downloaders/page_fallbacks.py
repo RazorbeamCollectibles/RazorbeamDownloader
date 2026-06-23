@@ -134,7 +134,7 @@ def download_video_map(worker, logger, silent_if_unavailable: bool = False) -> b
 
         self.signals.progress.emit(self.item, [
             (TreeColumn.TITLE, title),
-            (TreeColumn.STATUS, "â³"),
+            (TreeColumn.STATUS, "\u23f3"),
             (TreeColumn.PROGRESS, "0%"),
         ])
         logger.info(f"Download ({self.id}) Hidden video map media path detected. Downloading mapped video.")
@@ -161,15 +161,13 @@ def download_video_map(worker, logger, silent_if_unavailable: bool = False) -> b
                     elapsed = time.time() - start_time
                     speed = downloaded_size / elapsed if elapsed > 0 else 0
                     size_str = (
-                        f"{total_size / 1000:.2f} KB"
-                        if 0 < total_size < 1_000_000
-                        else f"{total_size / 1_000_000:.2f} MB"
-                        if total_size > 0 else "N/A"
+                        f"{downloaded_size / 1000:.2f} KB"
+                        if downloaded_size < 1_000_000
+                        else f"{downloaded_size / 1_000_000:.2f} MB"
                     )
                     self.signals.progress.emit(self.item, [
                         (TreeColumn.SIZE, size_str),
                         (TreeColumn.PROGRESS, percent_str),
-                        (TreeColumn.SPEED, f"{speed / 1_000_000:.2f} MB/s" if speed else "N/A"),
                     ])
         finally:
             media_response.close()
@@ -179,8 +177,7 @@ def download_video_map(worker, logger, silent_if_unavailable: bool = False) -> b
         self.signals.progress.emit(self.item, [
             (TreeColumn.SIZE, f"{out_path.stat().st_size / 1_000_000:.2f} MB"),
             (TreeColumn.PROGRESS, "100%"),
-            (TreeColumn.STATUS, "âœ…"),
-            (TreeColumn.SPEED, "-"),
+            (TreeColumn.STATUS, "\u2705"),
         ])
         logger.info(f"Download ({self.id}) Video map fallback succeeded.")
         return True
@@ -189,15 +186,13 @@ def download_video_map(worker, logger, silent_if_unavailable: bool = False) -> b
         if self._stop:
             logger.info(f"Download ({self.id}) stopped.")
             self.signals.progress.emit(self.item, [
-                (TreeColumn.STATUS, "âš ï¸"),
-                (TreeColumn.SPEED, "-"),
+                (TreeColumn.STATUS, "\u26a0\ufe0f"),
             ])
             return False
         self._note_403(e)
         logger.error(f"Download ({self.id}) Video map fallback failed: {e!r}")
         self.signals.progress.emit(self.item, [
-            (TreeColumn.STATUS, "âŒ"),
-            (TreeColumn.SPEED, "-"),
+            (TreeColumn.STATUS, "\u274c"),
         ])
         return False
 
@@ -267,15 +262,13 @@ def download_video_host_link(worker, logger, silent_if_unavailable: bool = False
         if self._stop:
             logger.info(f"Download ({self.id}) stopped.")
             self.signals.progress.emit(self.item, [
-                (TreeColumn.STATUS, "âš ï¸"),
-                (TreeColumn.SPEED, "-"),
+                (TreeColumn.STATUS, "\u26a0\ufe0f"),
             ])
             return False
         self._note_403(e)
         logger.error(f"Download ({self.id}) Video host unwrap fallback failed: {e!r}")
         self.signals.progress.emit(self.item, [
-            (TreeColumn.STATUS, "âŒ"),
-            (TreeColumn.SPEED, "-"),
+            (TreeColumn.STATUS, "\u274c"),
         ])
         return False
 
@@ -374,7 +367,7 @@ def download_vidara_stream(worker, logger, worker_logger_cls, silent_if_unavaila
         self._display_title_override = title
         self.signals.progress.emit(self.item, [
             (TreeColumn.TITLE, title),
-            (TreeColumn.STATUS, "â³"),
+            (TreeColumn.STATUS, "\u23f3"),
             (TreeColumn.PROGRESS, "0%"),
         ])
         logger.info(f"Download ({self.id}) Vidara stream URL detected. Downloading HLS.")
@@ -398,15 +391,13 @@ def download_vidara_stream(worker, logger, worker_logger_cls, silent_if_unavaila
         if self._stop:
             logger.info(f"Download ({self.id}) stopped.")
             self.signals.progress.emit(self.item, [
-                (TreeColumn.STATUS, "âš ï¸"),
-                (TreeColumn.SPEED, "-"),
+                (TreeColumn.STATUS, "\u26a0\ufe0f"),
             ])
             return False
         self._note_403(e)
         logger.error(f"Download ({self.id}) Vidara stream fallback failed: {e!r}")
         self.signals.progress.emit(self.item, [
-            (TreeColumn.STATUS, "âŒ"),
-            (TreeColumn.SPEED, "-"),
+            (TreeColumn.STATUS, "\u274c"),
         ])
         return False
 
@@ -538,13 +529,11 @@ def download_jwplayer_sources(worker, logger, silent_if_unavailable: bool = Fals
             logger.info(f"Download ({self.id}) stopped.")
             self.signals.progress.emit(self.item, [
                 (TreeColumn.STATUS, "⚠️"),
-                (TreeColumn.SPEED, "-"),
             ])
             return False
         self._note_403(e)
         logger.error(f"Download ({self.id}) JWPlayer fallback failed: {e!r}")
         self.signals.progress.emit(self.item, [
             (TreeColumn.STATUS, "❌"),
-            (TreeColumn.SPEED, "-"),
         ])
         return False

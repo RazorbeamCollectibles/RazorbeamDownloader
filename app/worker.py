@@ -18,13 +18,16 @@ from downloaders.fourchan_archive import download_archive_thread
 from downloaders.gelbooru import download_gelbooru_list, download_gelbooru_post
 from downloaders.gallery_dl_runner import fallback_gallery_dl
 from downloaders.segmented import download_segmented_site
+from downloaders.segmented_proxy import download_segmented_proxy
+from downloaders.video_preview import fix_black_first_frame
 from downloaders.youtube_thumbnail import apply_youtube_generated_thumbnail, dearrow_thumbnail_timestamp, embed_thumbnail_image, extract_thumbnail_frame, final_video_candidate, is_playable_video_file, probe_video_duration
 from fourchan import is_thread_url as is_4chan_thread_url
 from http_client import chrome_html_headers, curl_requests
 from output_leases import catbox_display_name, catbox_url_key
 from process_tracker import ProcessTracker
-from runtime_support import looks_like_http_403
+from runtime_support import looks_like_certificate_failure, looks_like_http_403
 from tool_paths import tool_or_name
+from url_rules import is_twitter_url
 from utils import ItemRoles, TreeColumn
 from youtube_pipeline import maybe_log_sponsorblock_processing, resolve_batch_display_title
 from worker_run import run_worker_impl
@@ -48,13 +51,12 @@ _PRIORITY_HLS_REQUEST_GAP_SECONDS = 4.0
 IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "gif", "webp", "bmp", "avif"}
 VIDEO_EXTENSIONS = {"mp4", "webm", "m4v", "mov", "avi", "mkv"}
 
-from downloaders.filename import get_unique_path, strip_emojis
+from downloaders.filename import format_file_size, get_unique_path, strip_emojis
 
 
 class WorkerSignals(QtCore.QObject):
     progress = QtCore.Signal(object, list)
     finished = QtCore.Signal(int)
-    private_instagram = QtCore.Signal(object, str)
     cookies_required = QtCore.Signal(object, str, str)
 
 
@@ -74,6 +76,8 @@ class MyLogger:
     def warning(self, msg):
         clean = ANSI_ESCAPE.sub('', msg)
         lower = clean.lower()
+        if looks_like_certificate_failure(clean):
+            self.worker._certificate_failure_seen = True
         if (
             ("youtube.com" in self.worker.link.lower() or "youtu.be" in self.worker.link.lower())
             and any(marker in lower for marker in (
@@ -92,6 +96,19 @@ class MyLogger:
     def error(self, msg):
         clean = ANSI_ESCAPE.sub('', msg)
         lower = clean.lower()
+        if "winerror 32" in lower and ".part" in lower and is_twitter_url(self.worker.link):
+            paths = []
+            for path_text in re.findall(r"'([^']+)'", clean):
+                if path_text.startswith("\\\\?\\"):
+                    path_text = path_text[4:]
+                paths.append(Path(path_text))
+            self.worker._gallery_finalize_part_path = next((path for path in paths if path.name.endswith(".part")), None)
+            self.worker._gallery_finalize_final_path = next((path for path in paths if not path.name.endswith(".part")), None)
+            self.worker._gallery_finalize_blocked = True
+            logger.warning(f"Download ({self.id}) Twitter gallery finalize locked; attempting recovery.")
+            return
+        if looks_like_certificate_failure(clean):
+            self.worker._certificate_failure_seen = True
         if any(marker in lower for marker in (
             "authentication",
             "cookies-from-browser",
@@ -146,17 +163,25 @@ class DownloadWorker(QtCore.QRunnable):
         self._prefetched_title: str | None = None
         self._youtube_batch_title: str | None = None
         self._site_403_seen = False
+        self._certificate_failure_seen = False
         self._process_tracker = ProcessTracker()
         self._response_lock = threading.Lock()
         self._active_response = None
         self._last_progress_log_key = None
         self._last_progress_log_bucket = 0
         self._overall_progress_percent = 0
+        self._logged_batch_component_paths = set()
         self._logged_postprocessor_starts = set()
         self._logged_sponsorblock_ids = set()
         self._gelbooru_batch_component_mode = False
         self._completion_logged = False
+        self._preview_frame_checked = False
         self._partial_files: set[Path] = set()
+        self._gallery_finalize_blocked = False
+        self._gallery_finalize_part_path: Path | None = None
+        self._gallery_finalize_final_path: Path | None = None
+        self._skip_next_gallery_sleep = False
+        self._native_playlist_sleep_seconds: float | None = None
         self._catbox_duplicate = False
         self._cookie_retry_allowed = bool(self.item.data(0, ItemRoles.CookieRetryAllowedRole))
         self._cookie_prompted = bool(self.item.data(0, ItemRoles.CookiePromptedRole))
@@ -172,6 +197,7 @@ class DownloadWorker(QtCore.QRunnable):
             or "i.4cdn.org" in link_lower
             or "instagram.com" in link_lower
             or "imgur.com/a/" in link_lower
+            or "redgifs.com/users/" in link_lower
         ):
             return float(self.config["general"].get("default_sleep_seconds", 1.0) or 0.0)
         return float(self.config["general"].get("youtube_sleep_seconds", 4.0) or 4.0)
@@ -186,7 +212,6 @@ class DownloadWorker(QtCore.QRunnable):
         logger.info(f"Download ({self.id}) {site_name} requires browser cookies. Requesting cookie import.")
         self.signals.progress.emit(self.item, [
             (TreeColumn.STATUS, "\u26a0\ufe0f"),
-            (TreeColumn.SPEED, "-"),
             (ItemRoles.HaltedProgressRole, True),
         ])
         self.signals.cookies_required.emit(self.item, self.link, site_name)
@@ -207,7 +232,6 @@ class DownloadWorker(QtCore.QRunnable):
         self._set_catbox_display_title(url)
         self.signals.progress.emit(self.item, [
             (TreeColumn.STATUS, "\u23f3"),
-            (TreeColumn.SPEED, "-"),
             (ItemRoles.HaltedProgressRole, True),
         ])
         logger.info(
@@ -222,7 +246,6 @@ class DownloadWorker(QtCore.QRunnable):
         self._last_saved_path = path
         updates = [
             (TreeColumn.STATUS, "\u2b07\ufe0f"),
-            (TreeColumn.SPEED, "-"),
             (ItemRoles.HaltedProgressRole, True),
             (ItemRoles.SavedFilesRole, [str(path)]),
         ]
@@ -307,6 +330,8 @@ class DownloadWorker(QtCore.QRunnable):
     def _note_403(self, exc: Exception) -> None:
         if looks_like_http_403(exc):
             self._site_403_seen = True
+        if looks_like_certificate_failure(exc):
+            self._certificate_failure_seen = True
 
     def _wait_for_priority_hls_slot(self) -> None:
         global _PRIORITY_HLS_LAST_REQUEST_AT
@@ -444,13 +469,9 @@ class DownloadWorker(QtCore.QRunnable):
             speed = d.get('speed')
             speed_str = f"{speed / 1_000_000:.2f} MB/s" if speed else "N/A"
 
-            size_bytes = d.get('total_bytes') or d.get('total_bytes_estimate')
-            if size_bytes:
-                size_str = (f"{size_bytes / 1000:.2f} KB"
-                            if size_bytes < 1_000_000
-                            else f"{size_bytes / 1_000_000:.2f} MB")
-            else:
-                size_str = "N/A"
+            downloaded_bytes = d.get("downloaded_bytes")
+            total_size_bytes = d.get("total_bytes") or d.get("total_bytes_estimate")
+            size_str = format_file_size(downloaded_bytes or total_size_bytes)
 
             maybe_log_sponsorblock_processing(self.link, info_dict, self.config, self._logged_sponsorblock_ids)
             self._maybe_log_download_percent(d, percent)
@@ -491,24 +512,69 @@ class DownloadWorker(QtCore.QRunnable):
                 (TreeColumn.TITLE, title),
                 (TreeColumn.SIZE, size_str),
                 (TreeColumn.PROGRESS, f"{overall_percent}%"),
-                (TreeColumn.SPEED, speed_str),
                 (TreeColumn.STATUS, "⏳"),
             ]
+            if any(index == TreeColumn.BATCH and str(value).endswith("/?") for index, value in batch_updates):
+                base_updates = [update for update in base_updates if update[0] != TreeColumn.SIZE]
             if any(index == TreeColumn.PROGRESS for index, _value in batch_updates):
                 base_updates = [update for update in base_updates if update[0] != TreeColumn.PROGRESS]
             self.signals.progress.emit(self.item, base_updates + batch_updates)
 
         elif d['status'] == 'finished':
             filename = d.get("filename")
+            info_dict = d.get("info_dict") or {}
             if filename:
                 path = Path(filename)
                 if path.exists():
                     self._last_saved_path = path
                     if path not in self._created_files:
                         self._created_files.append(path)
+                    self._log_native_batch_component(path, info_dict)
             self.signals.progress.emit(self.item, [
                 (TreeColumn.STATUS, "⏳"),
             ])
+            if self._should_sleep_after_native_component(info_dict):
+                plural = "s" if self.sleep_seconds != 1 else ""
+                logger.info(f"Download ({self.id}) Sleeping {self.sleep_seconds:g} second{plural} (download).")
+                self._sleep_between_downloads()
+
+    def _should_sleep_after_native_component(self, info_dict: dict) -> bool:
+        if self._stop:
+            return False
+        if "redgifs.com/users/" not in (self.link or "").lower():
+            return False
+        playlist_index = info_dict.get("playlist_index")
+        if not playlist_index:
+            return False
+        playlist_total = (
+            info_dict.get("playlist_count")
+            or info_dict.get("n_entries")
+            or info_dict.get("__last_playlist_index")
+        )
+        if not playlist_total:
+            return True
+        try:
+            return int(playlist_index) < int(playlist_total)
+        except Exception:
+            return True
+
+    def _log_native_batch_component(self, path: Path, info_dict: dict) -> None:
+        playlist_index = info_dict.get("playlist_index")
+        playlist_total = (
+            info_dict.get("playlist_count")
+            or info_dict.get("n_entries")
+            or info_dict.get("__last_playlist_index")
+        )
+        if not (playlist_index or playlist_total):
+            return
+        resolved = str(Path(path).resolve())
+        if resolved in self._logged_batch_component_paths:
+            return
+        self._logged_batch_component_paths.add(resolved)
+        if playlist_index and playlist_total:
+            logger.info(f"Download ({self.id}) Saved batch component {playlist_index}/{playlist_total}: {Path(path).name}")
+        else:
+            logger.info(f"Download ({self.id}) Saved batch component: {Path(path).name}")
 
     def _overall_download_percent(self, d: dict, percent_text: str) -> int:
         match = re.search(r"(\d+(?:\.\d+)?)%", percent_text or "")
@@ -554,6 +620,14 @@ class DownloadWorker(QtCore.QRunnable):
 
     def _apply_youtube_generated_thumbnail(self) -> None:
         apply_youtube_generated_thumbnail(self, logger)
+
+    def _fix_black_first_frame(self) -> None:
+        if self._preview_frame_checked:
+            return
+        if not is_twitter_url(self.link):
+            return
+        self._preview_frame_checked = True
+        fix_black_first_frame(self, logger)
 
     def _convert_twitter_gif_files(self, files: list[Path]) -> list[Path]:
         """Convert X/Twitter animated-GIF MP4 variants back to GIF files."""
@@ -618,7 +692,6 @@ class DownloadWorker(QtCore.QRunnable):
         logger.error(f"Download ({self.id}) Downloaded file is not a playable video.")
         self.signals.progress.emit(self.item, [
             (TreeColumn.STATUS, "❓"),
-            (TreeColumn.SPEED, "-"),
         ])
         self._had_error = True
         return False
@@ -666,6 +739,8 @@ class DownloadWorker(QtCore.QRunnable):
             self.signals.finished.emit(self.id)
             return
         self._convert_webp_to_jpg()
+        if not self._stop:
+            self._fix_black_first_frame()
         saved_files = [
             str(path) for path in dict.fromkeys(Path(path) for path in self._created_files)
             if Path(path).is_file()
@@ -744,6 +819,9 @@ class DownloadWorker(QtCore.QRunnable):
     def _download_segmented_site(self):
         download_segmented_site(self, logger)
 
+    def _download_segmented_proxy(self) -> bool:
+        return download_segmented_proxy(self, logger, MyLogger)
+
     # ------------------------------------------------------------------
     def run(self):
         try:
@@ -752,7 +830,6 @@ class DownloadWorker(QtCore.QRunnable):
             logger.exception(f"Download ({self.id}) worker crashed: {e}")
             self.signals.progress.emit(self.item, [
                 (TreeColumn.STATUS, "\u274c"),
-                (TreeColumn.SPEED, "-"),
             ])
             self.emit_finished()
 

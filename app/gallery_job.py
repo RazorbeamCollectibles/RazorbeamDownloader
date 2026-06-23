@@ -5,6 +5,7 @@ from urllib.parse import urlparse
 from direct_media import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
 from downloaders.filename import format_file_size, strip_emojis
 from filename_rules import basic_utc_filename
+from gallery_files import files_match_md5, find_existing_duplicate_by_md5
 from gallery_results import GalleryMetadata
 from gallery_setup import GallerySiteFlags
 from gallery_state import GalleryRunState
@@ -82,7 +83,48 @@ def create_tracking_job(download_job_cls, extraction_link: str, context: Gallery
             try:
                 result = super().handle_url(url, kwdict)
                 path = _current_pathfmt_path(self) or planned_path or Path("")
-                context.state.record_download_result(url, path, worker_id=worker.id, existed_before=existed_before)
+                record_path = path
+                record_existed_before = existed_before
+                duplicate_path = (
+                    find_existing_duplicate_by_md5(path, exclude={path})
+                    if path and path.is_file()
+                    else None
+                )
+                if duplicate_path:
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+                    worker._skip_next_gallery_sleep = True
+                    record_path = duplicate_path
+                    record_existed_before = True
+                elif path and path.is_file() and context.state.was_existing_file(path):
+                    worker._skip_next_gallery_sleep = True
+                    record_existed_before = True
+                elif (
+                    existed_before
+                    and planned_path
+                    and planned_path.is_file()
+                    and path
+                    and path.is_file()
+                    and not _same_path(path, planned_path)
+                ):
+                    if files_match_md5(planned_path, path):
+                        try:
+                            path.unlink()
+                        except OSError:
+                            pass
+                        worker._skip_next_gallery_sleep = True
+                        record_path = planned_path
+                        record_existed_before = True
+                    else:
+                        record_existed_before = False
+                context.state.record_download_result(
+                    url,
+                    record_path,
+                    worker_id=worker.id,
+                    existed_before=record_existed_before,
+                )
                 _emit_after_download_progress(context)
                 return result
             finally:
@@ -98,6 +140,13 @@ def _current_pathfmt_path(job) -> Path | None:
     pathfmt = getattr(job, "pathfmt", None)
     path = Path(getattr(pathfmt, "path", "") or "")
     return path if str(path) != "." else None
+
+
+def _same_path(left: Path, right: Path) -> bool:
+    try:
+        return left.resolve() == right.resolve()
+    except OSError:
+        return left.absolute() == right.absolute()
 
 
 def _remove_cancelled_partial(worker, job) -> None:

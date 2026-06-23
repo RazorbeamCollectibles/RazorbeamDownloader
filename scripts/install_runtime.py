@@ -44,6 +44,9 @@ def run_pip(args: list[str]) -> int:
     install_packages: list[str] = []
     install_bucket = 0
     stream_done = False
+    success_seen = False
+    success_seen_at = 0.0
+    success_after_stall = False
     while True:
         try:
             raw_line = line_queue.get(timeout=1.0)
@@ -55,6 +58,22 @@ def run_pip(args: list[str]) -> int:
                     max(0, (install_bucket * len(install_packages) - 1) // 100),
                 )
                 emit(f"pip: Installing packages: {install_bucket}% ({install_packages[index]})")
+            elif success_seen and process.poll() is None:
+                import time
+                elapsed = time.monotonic() - success_seen_at
+                if elapsed > 8:
+                    emit("pip: Finalizer did not exit after success; validating installed packages...")
+                    try:
+                        process.terminate()
+                        process.wait(timeout=5)
+                    except Exception:
+                        try:
+                            process.kill()
+                            process.wait(timeout=5)
+                        except Exception:
+                            pass
+                    success_after_stall = True
+                    break
             continue
         if raw_line is None:
             stream_done = True
@@ -95,11 +114,16 @@ def run_pip(args: list[str]) -> int:
         if line.startswith("Successfully installed ") and install_packages:
             emit("pip: Installing packages: 100%")
             install_packages = []
+            import time
+            success_seen = True
+            success_seen_at = time.monotonic()
 
         if stream_done and process.poll() is not None:
             break
 
-    return process.wait()
+    if process.poll() is None:
+        return process.wait()
+    return 0 if success_after_stall else process.returncode
 
 
 def main() -> int:

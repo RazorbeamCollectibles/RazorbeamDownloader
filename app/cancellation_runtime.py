@@ -36,6 +36,16 @@ def sleep_interruptibly(worker, seconds: float) -> None:
         _ORIGINAL_TIME_SLEEP(min(0.1, remaining))
 
 
+@contextmanager
+def fixed_internal_sleep_context():
+    previous = getattr(_SLEEP_LOCAL, "fixed_internal", False)
+    _SLEEP_LOCAL.fixed_internal = True
+    try:
+        yield
+    finally:
+        _SLEEP_LOCAL.fixed_internal = previous
+
+
 def run_ytdlp_download(worker, ydl, urls):
     with native_download_context(worker):
         return ydl.download(urls)
@@ -87,8 +97,11 @@ def _install_gallery_request_patch() -> None:
         original_request = Session.request
 
         def tracked_request(session, *args, **kwargs):
-            response = original_request(session, *args, **kwargs)
             worker = getattr(_SLEEP_LOCAL, "worker", None)
+            if worker is not None and getattr(worker, "_stop", False):
+                from gallery_dl import exception as gdl_exception
+                raise gdl_exception.StopExtraction()
+            response = original_request(session, *args, **kwargs)
             if worker is not None and getattr(_SLEEP_LOCAL, "context", None) == "gallery":
                 worker._set_active_response(response)
             return response
@@ -115,6 +128,10 @@ def _install_gallery_receive_patch() -> None:
                     downloaded = bytes_start
                     for chunk in content:
                         if getattr(worker, "_stop", False):
+                            try:
+                                worker._close_active_response()
+                            except Exception:
+                                pass
                             raise gdl_exception.StopExtraction()
                         downloaded += len(chunk)
                         worker._emit_gallery_download_progress(downloaded, bytes_total)
@@ -161,9 +178,26 @@ def _install_sleep_patch() -> None:
             if worker is None:
                 return _ORIGINAL_TIME_SLEEP(seconds)
             context = getattr(_SLEEP_LOCAL, "context", "native")
-            target = max(0.0, float(getattr(worker, "sleep_seconds", seconds)))
+            if getattr(_SLEEP_LOCAL, "fixed_internal", False):
+                target = max(0.0, float(seconds))
+            elif context == "gallery":
+                target = max(0.0, float(getattr(worker, "sleep_seconds", seconds)))
+            elif context == "native":
+                playlist_sleep = getattr(worker, "_native_playlist_sleep_seconds", None)
+                try:
+                    is_playlist_sleep = playlist_sleep is not None and abs(float(seconds) - float(playlist_sleep)) < 0.001
+                except Exception:
+                    is_playlist_sleep = False
+                target = max(0.0, float(getattr(worker, "sleep_seconds", seconds) if is_playlist_sleep else seconds))
+            else:
+                target = max(0.0, float(seconds))
             if context == "gallery":
-                logger.info(f"Download ({worker.id}) Sleeping {target:g} second{'s' if target != 1 else ''} (download).")
+                fixed_internal = getattr(_SLEEP_LOCAL, "fixed_internal", False)
+                if not fixed_internal and getattr(worker, "_skip_next_gallery_sleep", False):
+                    worker._skip_next_gallery_sleep = False
+                    return
+                if not fixed_internal:
+                    logger.info(f"Download ({worker.id}) Sleeping {target:g} second{'s' if target != 1 else ''} (download).")
             deadline = time.monotonic() + target
             while True:
                 if getattr(worker, "_stop", False):

@@ -63,7 +63,6 @@ class AppRuntimeMixin:
             return
         worker.signals.finished.connect(self.on_worker_finished)
         worker.signals.progress.connect(self.on_dl_progress)
-        worker.signals.private_instagram.connect(self.handle_private_instagram)
         worker.signals.cookies_required.connect(self.handle_cookies_required)
         worker._rb_signals_connected = True
 

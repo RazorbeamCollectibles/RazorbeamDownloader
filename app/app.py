@@ -1,8 +1,30 @@
 import logging
+import multiprocessing
 import os
 import sys
 import faulthandler
 from pathlib import Path
+
+multiprocessing.freeze_support()
+
+_SINGLE_INSTANCE_HANDLE = None
+
+
+def _claim_single_instance():
+    if sys.platform != "win32":
+        return
+    import ctypes
+
+    global _SINGLE_INSTANCE_HANDLE
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _SINGLE_INSTANCE_HANDLE = kernel32.CreateMutexW(None, False, "Local\\RazorbeamDownloader.SingleInstance")
+    if not _SINGLE_INSTANCE_HANDLE:
+        return
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        sys.exit(0)
+
+
+_claim_single_instance()
 
 
 def _bootstrap_downloaded_python_dependencies():
@@ -18,12 +40,25 @@ def _bootstrap_downloaded_python_dependencies():
         Path("requests") / "__init__.py",
     )
     if python_root.is_dir():
-        slots = [
-            slot for slot in python_root.iterdir()
-            if slot.is_dir() and all((slot / marker).is_file() for marker in required)
-        ]
+        slots = []
+        try:
+            candidates = list(python_root.iterdir())
+        except OSError:
+            candidates = []
+        for slot in candidates:
+            try:
+                if slot.is_dir() and all((slot / marker).is_file() for marker in required):
+                    slots.append(slot)
+            except OSError:
+                continue
         if slots:
-            selected = str(max(slots, key=lambda slot: slot.stat().st_mtime))
+            def slot_mtime(slot):
+                try:
+                    return slot.stat().st_mtime
+                except OSError:
+                    return 0
+
+            selected = str(max(slots, key=slot_mtime))
             if selected in sys.path:
                 sys.path.remove(selected)
             sys.path.insert(0, selected)
@@ -34,7 +69,6 @@ _bootstrap_downloaded_python_dependencies()
 
 from PySide6 import QtCore, QtGui, QtWidgets
 from color_theme import apply_application_theme
-from ui.main_window import Ui_MainWindow
 from dependency_actions_mixin import DependencyActionsMixin
 from download_list_mixin import DownloadListMixin
 from queue_actions_mixin import QueueActionsMixin
@@ -42,7 +76,7 @@ from site_dialogs_mixin import SiteDialogsMixin
 from app_state_mixin import AppStateMixin
 from log_options_mixin import LogOptionsMixin
 from clipboard_url_mixin import ClipboardUrlMixin
-from app_ui_builder import build_main_window_ui
+from app_ui_builder import build_main_window_ui, setup_base_window_ui
 from app_bindings_mixin import AppBindingsMixin
 from app_runtime_mixin import AppRuntimeMixin
 from utils import RESOURCE_ROOT, ROOT
@@ -60,10 +94,10 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-class MainWindow(AppRuntimeMixin, AppBindingsMixin, LogOptionsMixin, AppStateMixin, DependencyActionsMixin, DownloadListMixin, QueueActionsMixin, SiteDialogsMixin, ClipboardUrlMixin, QtWidgets.QMainWindow, Ui_MainWindow):
+class MainWindow(AppRuntimeMixin, AppBindingsMixin, LogOptionsMixin, AppStateMixin, DependencyActionsMixin, DownloadListMixin, QueueActionsMixin, SiteDialogsMixin, ClipboardUrlMixin, QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setupUi(self)
+        setup_base_window_ui(self)
         self.setWindowTitle("Razorbeam Downloader")
         self.gb_downloads.setTitle("")
         self.gb_params.setTitle("")
@@ -89,11 +123,6 @@ class MainWindow(AppRuntimeMixin, AppBindingsMixin, LogOptionsMixin, AppStateMix
         self.te_link.setFocus()
         self.load_config()
         self.update_date_widgets()
-
-        self.menuBar.removeAction(self.menuHelp.menuAction())
-        self.menuBar.removeAction(self.menuEdit.menuAction())
-        self.menuBar.removeAction(self.menuFile.menuAction())
-        self.menuBar.setVisible(False)
 
         self.connect_ui()
         self.pb_download.setEnabled(False)

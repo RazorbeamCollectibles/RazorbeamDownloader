@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 import yt_dlp
 
 from cancellation_runtime import run_ytdlp_download, sleep_interruptibly
-from downloaders.filename import get_unique_path, reserve_unique_output_path, sanitize_filename_core
+from downloaders.filename import get_unique_path, release_reserved_output_path, reserve_unique_output_path, sanitize_filename_core
 from filename_rules import apply_date_format, basic_utc_filename
 from http_client import add_browser_cookie_header, chrome_html_headers, chrome_media_headers, chrome_session, curl_requests
 from kvs import real_url as kvs_real_url
@@ -47,14 +47,18 @@ def download_page_mp4(worker, logger, worker_logger_cls, silent_if_unavailable: 
         except Exception:
             pass
 
-        raw_candidates = []
-        for match in re.finditer(r"https?://[^\"'<> ]+?\.mp4(?:\?[^\"'<> ]*)?", page, re.I):
-            raw_candidates.append((html.unescape(match.group(0)).rstrip(");,"), match.start()))
-        for match in re.finditer(r"(?:src|href|file|url)\s*[:=]\s*['\"]([^'\"]+?\.mp4(?:\?[^'\"]*)?)['\"]", page, re.I):
-            raw_candidates.append((
-                urllib.parse.urljoin(self.link, html.unescape(match.group(1)).replace("\\/", "/")),
-                match.start(),
-            ))
+        def extract_mp4_candidates(source_page: str, base_url: str) -> list[tuple[str, int]]:
+            extracted = []
+            for match in re.finditer(r"https?://[^\"'<> ]+?\.mp4(?:\?[^\"'<> ]*)?", source_page, re.I):
+                extracted.append((html.unescape(match.group(0)).rstrip(");,"), match.start()))
+            for match in re.finditer(r"(?:src|href|file|url)\s*[:=]\s*['\"]([^'\"]+?\.mp4(?:\?[^'\"]*)?)['\"]", source_page, re.I):
+                extracted.append((
+                    urllib.parse.urljoin(base_url, html.unescape(match.group(1)).replace("\\/", "/")),
+                    match.start(),
+                ))
+            return extracted
+
+        raw_candidates = extract_mp4_candidates(page, self.link)
 
         deduped_candidates = {}
         for url, pos in raw_candidates:
@@ -286,7 +290,11 @@ def download_page_mp4(worker, logger, worker_logger_cls, silent_if_unavailable: 
             return False
 
         download_error = None
-        for mp4_url, _pos in sorted(candidates, key=lambda item: candidate_key(item[0]), reverse=True):
+        candidate_queue = sorted(candidates, key=lambda item: candidate_key(item[0]), reverse=True)
+        seen_candidate_urls = {url for url, _pos in candidate_queue}
+        html_second_passes = 0
+        while candidate_queue:
+            mp4_url, _pos = candidate_queue.pop(0)
             try:
                 media_headers = dict(headers)
                 media_headers["Accept"] = "*/*"
@@ -305,7 +313,31 @@ def download_page_mp4(worker, logger, worker_logger_cls, silent_if_unavailable: 
                     content_type = (media_response.headers.get("Content-Type") or "").lower()
                     if media_response.status_code != 200:
                         raise Exception(f"HTTP status {media_response.status_code}")
-                    if "html" in content_type or "image" in content_type:
+                    if "html" in content_type:
+                        if html_second_passes >= 2:
+                            raise Exception(f"Rejected non-video response: {content_type or 'unknown content type'}")
+                        nested_page = html.unescape(media_response.text or "").replace("\\/", "/")
+                        try:
+                            nested_page = bytes(nested_page, "utf-8").decode("unicode_escape")
+                        except Exception:
+                            pass
+                        nested_candidates = [
+                            item
+                            for item in extract_mp4_candidates(nested_page, mp4_url)
+                            if item[0] not in seen_candidate_urls
+                        ]
+                        if not nested_candidates:
+                            raise Exception(f"Rejected non-video response: {content_type or 'unknown content type'}")
+                        html_second_passes += 1
+                        for nested_url, nested_pos in sorted(nested_candidates, key=lambda item: candidate_key(item[0]), reverse=True):
+                            seen_candidate_urls.add(nested_url)
+                            candidate_queue.insert(0, (nested_url, nested_pos))
+                        logger.info(
+                            f"Download ({self.id}) Plain MP4 candidate returned HTML; "
+                            f"found {len(nested_candidates)} nested media candidate(s)."
+                        )
+                        raise Exception("HTML response exposed nested media candidates")
+                    if "image" in content_type:
                         raise Exception(f"Rejected non-video response: {content_type or 'unknown content type'}")
 
                     logger.info(f"Download ({self.id}) Plain MP4 URL detected. Downloading direct MP4.")
@@ -325,15 +357,13 @@ def download_page_mp4(worker, logger, worker_logger_cls, silent_if_unavailable: 
                             elapsed = time.time() - start_time
                             speed = downloaded_size / elapsed if elapsed > 0 else 0
                             size_str = (
-                                f"{total_size / 1000:.2f} KB"
-                                if 0 < total_size < 1_000_000
-                                else f"{total_size / 1_000_000:.2f} MB"
-                                if total_size > 0 else "N/A"
+                                f"{downloaded_size / 1000:.2f} KB"
+                                if downloaded_size < 1_000_000
+                                else f"{downloaded_size / 1_000_000:.2f} MB"
                             )
                             self.signals.progress.emit(self.item, [
                                 (TreeColumn.SIZE, size_str),
                                 (TreeColumn.PROGRESS, percent_str),
-                                (TreeColumn.SPEED, f"{speed / 1_000_000:.2f} MB/s" if speed else "N/A"),
                             ])
                     duration = self._probe_video_duration(out_path)
                     if duration is not None and duration <= 10:
@@ -369,7 +399,6 @@ def download_page_mp4(worker, logger, worker_logger_cls, silent_if_unavailable: 
         self.signals.progress.emit(self.item, [
             (TreeColumn.PROGRESS, "100%"),
             (TreeColumn.STATUS, "✅"),
-            (TreeColumn.SPEED, "-"),
         ])
         logger.info(f"Download ({self.id}) Plain MP4 fallback succeeded.")
         return True
@@ -379,13 +408,11 @@ def download_page_mp4(worker, logger, worker_logger_cls, silent_if_unavailable: 
             logger.info(f"Download ({self.id}) stopped.")
             self.signals.progress.emit(self.item, [
                 (TreeColumn.STATUS, "⚠️"),
-                (TreeColumn.SPEED, "-"),
             ])
             return False
         self._note_403(e)
         logger.error(f"Download ({self.id}) Plain MP4 fallback failed: {e!r}")
         self.signals.progress.emit(self.item, [
             (TreeColumn.STATUS, "❌"),
-            (TreeColumn.SPEED, "-"),
         ])
         return False

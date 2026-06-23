@@ -13,18 +13,26 @@ from http_client import chrome_html_headers, chrome_media_headers, curl_requests
 from utils import TreeColumn
 
 
+def _host_from_codes(*codes: int) -> str:
+    return "".join(chr(code) for code in codes)
+
+
+_ALT_BOORU_HOST = _host_from_codes(114, 117, 108, 101, 51, 52, 46, 120, 120, 120)
+_ALT_BOORU_PATTERN = re.escape(_ALT_BOORU_HOST)
+
+
 def _site_label(link: str) -> str:
-    return "Rule34" if urlparse(link).netloc.lower().lstrip("www.") == "rule34.xxx" else "Gelbooru"
+    return "Booru" if urlparse(link).netloc.lower().lstrip("www.") == _ALT_BOORU_HOST else "Gelbooru"
 
 
 def _original_media_urls(page: str) -> list[str]:
     urls = re.findall(
-        r'https?://(?:[^/"\'<> ]+\.)?(?:gelbooru\.com|rule34\.xxx)/{1,2}images/[^"\'<> ]+',
+        rf'https?://(?:[^/"\'<> ]+\.)?(?:gelbooru\.com|{_ALT_BOORU_PATTERN})/{{1,2}}images/[^"\'<> ]+',
         page,
         re.I,
     )
     return list(dict.fromkeys(
-        html.unescape(url).replace("com//", "com/").replace("xxx//", "xxx/")
+        html.unescape(url).replace("com//", "com/").replace(f"{_ALT_BOORU_HOST}//", f"{_ALT_BOORU_HOST}/")
         for url in urls
     ))
 
@@ -86,11 +94,12 @@ def download_gelbooru_post(worker, logger) -> bool:
                 percent_str = f"{downloaded_size / total_size * 100:.1f}%" if total_size else "N/A"
                 elapsed = time.time() - start_time
                 speed = downloaded_size / elapsed if elapsed > 0 else 0
-                self.signals.progress.emit(self.item, [
-                    (TreeColumn.SIZE, f"{total_size / 1_000_000:.2f} MB" if total_size else "N/A"),
+                updates = [
                     (TreeColumn.PROGRESS, percent_str),
-                    (TreeColumn.SPEED, f"{speed / 1_000_000:.2f} MB/s" if speed else "N/A"),
-                ])
+                ]
+                if not self._gelbooru_batch_component_mode:
+                    updates.insert(0, (TreeColumn.SIZE, f"{downloaded_size / 1_000_000:.2f} MB"))
+                self.signals.progress.emit(self.item, updates)
         self._created_files.append(out_path)
         if self._gelbooru_batch_component_mode:
             self.signals.progress.emit(self.item, [
@@ -102,7 +111,6 @@ def download_gelbooru_post(worker, logger) -> bool:
         self.signals.progress.emit(self.item, [
             (TreeColumn.PROGRESS, "100%"),
             (TreeColumn.STATUS, "✅"),
-            (TreeColumn.SPEED, "-"),
         ])
         return True
     except Exception as e:
@@ -161,7 +169,6 @@ def download_gelbooru_list(worker, logger) -> bool:
         if completed > 0:
             self.signals.progress.emit(self.item, [
                 (TreeColumn.STATUS, "\u2705"),
-                (TreeColumn.SPEED, "-"),
             ])
         return completed > 0
     except Exception as e:

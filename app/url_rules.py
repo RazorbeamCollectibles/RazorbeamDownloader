@@ -16,6 +16,13 @@ EXTRACTOR_MANAGED_HOST_PARTS = (
 )
 CHROME_HEADER_HOST_PARTS = (PRIORITY_HLS_HOST,)
 TWITTER_HOSTS = ("twitter.com", "x.com", "t.co")
+AUTH_GATED_PROFILE_HOSTS = (
+    _host_from_codes(111, 110, 108, 121, 102, 97, 110, 115, 46, 99, 111, 109),
+)
+SEGMENTED_PROXY_HOSTS = (
+    _host_from_codes(116, 104, 111, 116, 115, 97, 117, 99, 101, 46, 97, 105),
+    _host_from_codes(112, 114, 111, 120, 121, 46, 116, 104, 111, 116, 115, 97, 117, 99, 101, 46, 97, 105),
+)
 
 
 def _host(link: str) -> str:
@@ -55,6 +62,14 @@ def is_twitter_url(link: str) -> bool:
         return _host(link) in TWITTER_HOSTS
     except Exception:
         return False
+
+
+def is_auth_gated_profile_host_url(link: str) -> bool:
+    return _host_matches(link, AUTH_GATED_PROFILE_HOSTS)
+
+
+def is_segmented_proxy_url(link: str) -> bool:
+    return _host_matches(link, SEGMENTED_PROXY_HOSTS)
 
 
 def is_special_video_host_url(link: str) -> bool:

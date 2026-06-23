@@ -162,16 +162,14 @@ def download_kvs_obfuscated(worker, logger, worker_logger_cls, silent_if_unavail
                             speed = downloaded_size / elapsed if elapsed > 0 else 0
                             speed_str = f"{speed / 1_000_000:.2f} MB/s" if speed else "N/A"
                             size_str = (
-                                f"{total_size / 1000:.2f} KB"
-                                if 0 < total_size < 1_000_000
-                                else f"{total_size / 1_000_000:.2f} MB"
-                                if total_size > 0 else "N/A"
+                                f"{downloaded_size / 1000:.2f} KB"
+                                if downloaded_size < 1_000_000
+                                else f"{downloaded_size / 1_000_000:.2f} MB"
                             )
 
                             self.signals.progress.emit(self.item, [
                                 (TreeColumn.SIZE, size_str),
                                 (TreeColumn.PROGRESS, percent_str),
-                                (TreeColumn.SPEED, speed_str),
                             ])
                 finally:
                     video_response.close()
@@ -195,7 +193,6 @@ def download_kvs_obfuscated(worker, logger, worker_logger_cls, silent_if_unavail
         self.signals.progress.emit(self.item, [
             (TreeColumn.PROGRESS, "100%"),
             (TreeColumn.STATUS, "✅"),
-            (TreeColumn.SPEED, "-"),
         ])
         return True
 
@@ -204,14 +201,12 @@ def download_kvs_obfuscated(worker, logger, worker_logger_cls, silent_if_unavail
             logger.info(f"Download ({self.id}) stopped.")
             self.signals.progress.emit(self.item, [
                 (TreeColumn.STATUS, "⚠️"),
-                (TreeColumn.SPEED, "-"),
             ])
             return False
         self._note_403(e)
         logger.error(f"Download ({self.id}) KVS fallback download failed: {e!r}")
         self.signals.progress.emit(self.item, [
             (TreeColumn.STATUS, "❌"),
-            (TreeColumn.SPEED, "-"),
         ])
         return False
 
@@ -330,15 +325,13 @@ def download_ajax_reversebuffer(worker, logger, worker_logger_cls, silent_if_una
                             elapsed = time.time() - start_time
                             speed = downloaded_size / elapsed if elapsed > 0 else 0
                             size_str = (
-                                f"{total_size / 1000:.2f} KB"
-                                if 0 < total_size < 1_000_000
-                                else f"{total_size / 1_000_000:.2f} MB"
-                                if total_size > 0 else "N/A"
+                                f"{downloaded_size / 1000:.2f} KB"
+                                if downloaded_size < 1_000_000
+                                else f"{downloaded_size / 1_000_000:.2f} MB"
                             )
                             self.signals.progress.emit(self.item, [
                                 (TreeColumn.SIZE, size_str),
                                 (TreeColumn.PROGRESS, percent_str),
-                                (TreeColumn.SPEED, f"{speed / 1_000_000:.2f} MB/s" if speed else "N/A"),
                             ])
                 finally:
                     media_response.close()
@@ -361,7 +354,6 @@ def download_ajax_reversebuffer(worker, logger, worker_logger_cls, silent_if_una
         self.signals.progress.emit(self.item, [
             (TreeColumn.PROGRESS, "100%"),
             (TreeColumn.STATUS, "✅"),
-            (TreeColumn.SPEED, "-"),
         ])
         logger.info(f"Download ({self.id}) AJAX reversebuffer fallback succeeded.")
         return True
@@ -371,14 +363,12 @@ def download_ajax_reversebuffer(worker, logger, worker_logger_cls, silent_if_una
             logger.info(f"Download ({self.id}) stopped.")
             self.signals.progress.emit(self.item, [
                 (TreeColumn.STATUS, "⚠️"),
-                (TreeColumn.SPEED, "-"),
             ])
             return False
         self._note_403(e)
         logger.error(f"Download ({self.id}) AJAX reversebuffer fallback failed: {e!r}")
         self.signals.progress.emit(self.item, [
             (TreeColumn.STATUS, "❌"),
-            (TreeColumn.SPEED, "-"),
         ])
         return False
 
@@ -444,13 +434,11 @@ def download_hash_embed(worker, logger, worker_logger_cls, silent_if_unavailable
             logger.info(f"Download ({self.id}) stopped.")
             self.signals.progress.emit(self.item, [
                 (TreeColumn.STATUS, "⚠️"),
-                (TreeColumn.SPEED, "-"),
             ])
             return False
         self._note_403(e)
         logger.error(f"Download ({self.id}) Iframe hash fallback failed: {e!r}")
         self.signals.progress.emit(self.item, [
             (TreeColumn.STATUS, "❌"),
-            (TreeColumn.SPEED, "-"),
         ])
         return False

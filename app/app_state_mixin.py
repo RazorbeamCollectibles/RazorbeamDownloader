@@ -4,15 +4,28 @@ import logging
 import os
 import re
 import sys
+from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from color_theme import halted_progress_bar_stylesheet, progress_bar_stylesheet, reset_colors, sync_active_colors, ui_color
 from color_schemes import ColorSchemesDialog, ensure_default_scheme
+from runtime_support import BROWSE_COOKIE_BROWSER_VALUE, infer_cookie_browser_from_exe
 from sponsorblock import DEFAULT_CATEGORIES as SPONSORBLOCK_DEFAULT_CATEGORIES
 from utils import COOKIES_DIR, RESOURCE_ROOT, ROOT, ItemRoles, TreeColumn, ensure_python_deps_path, load_toml, save_toml, saved_file_identity
 
 logger = logging.getLogger(__name__)
+
+
+def _waterfox_profile_path() -> Path | None:
+    profiles_dir = Path(os.environ.get("APPDATA", "")) / "Waterfox" / "Profiles"
+    if not profiles_dir.is_dir():
+        return None
+    profiles = [path for path in profiles_dir.iterdir() if path.is_dir() and (path / "cookies.sqlite").is_file()]
+    if not profiles:
+        return None
+    profiles.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+    return profiles[0]
 
 
 class CookieTesterSignals(QtCore.QObject):
@@ -90,7 +103,7 @@ class AppStateMixin:
             self.config["general"]["geometry"] = []
         self.config["general"]["always_ontop"] = self.cb_ontop.isChecked()
         self.config["general"]["font_size_mode"] = self.dd_font_size.currentIndex()
-        self.config["general"]["default_sleep_seconds"] = self.sb_default_sleep.value()
+        self.config["general"]["default_sleep_seconds"] = float(self.sb_default_sleep.value())
         self.config["general"]["utc_filenames_only"] = self.cb_utc_filename.isChecked()
         self.config["general"]["4chan_only_filename"] = self.cb_4chan_filename.isChecked()
         self.config["general"]["4chan_utc_filenames"] = self.cb_4chan_utc_filename.isChecked()
@@ -110,7 +123,7 @@ class AppStateMixin:
         self.config["general"]["sponsorblock_chapters"] = sponsor_mode == "chapters"
         self.config["general"]["sponsorblock_remove"] = sponsor_mode == "remove"
         self.config["general"]["sponsorblock_categories"] = self.selected_sponsorblock_categories()
-        self.config["general"]["cookies"] = self.dd_cookies.currentText()
+        self.config["general"]["cookies"] = self.dd_cookies.currentData() or "None"
         self.config["general"]["filename_format"] = self.dd_filename.currentIndex()
         self.config["general"]["date_format"] = self.dd_date.currentIndex()
         self.config["general"]["col_ratios"] = self.current_column_ratios()
@@ -187,50 +200,63 @@ class AppStateMixin:
             if widget is self.log_widget or self.log_widget.isAncestorOf(widget):
                 continue
             widget.setFont(font)
+        self.update_bottom_action_button_sizes()
         self.log_widget.setFont(QtGui.QFont("Consolas", self.log_font_size))
         QtCore.QTimer.singleShot(0, self.apply_column_ratios)
 
-    def startup_file_path(self):
-        appdata = os.environ.get("APPDATA")
-        if not appdata:
-            return None
-        return os.path.join(
-            appdata,
-            "Microsoft",
-            "Windows",
-            "Start Menu",
-            "Programs",
-            "Startup",
-            "Razorbeam Downloader.cmd",
-        )
+    def update_bottom_action_button_sizes(self):
+        buttons = getattr(self, "bottom_action_buttons", ())
+        if not buttons:
+            return
+        width = max(128, *(button.sizeHint().width() + 18 for button in buttons))
+        height = max(30, *(button.sizeHint().height() + 8 for button in buttons))
+        for button in buttons:
+            button.setMinimumSize(width, height)
+            button.setMaximumWidth(width)
+            button.setProperty("rbVisibleMinimumWidth", width)
+            button.setProperty("rbVisibleMaximumWidth", width)
 
-    def startup_file_text(self):
+    def startup_registry_value_name(self):
+        return "Razorbeam Downloader"
+
+    def startup_registry_command(self):
         if getattr(sys, "frozen", False):
-            command = f'start "" "{sys.executable}" --startup'
-            working_dir = os.path.dirname(sys.executable)
-        else:
-            command = f'start "" "{sys.executable}" "{ROOT / "app.py"}" --startup'
-            working_dir = ROOT
-        return f'@echo off\ncd /d "{working_dir}"\n{command}\n'
+            return f'"{sys.executable}" --startup'
+        return f'"{sys.executable}" "{ROOT / "app.py"}" --startup'
 
     def set_run_on_startup(self, enabled):
-        path = self.startup_file_path()
-        if not path:
-            raise OSError("APPDATA is unavailable")
-        if enabled:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w", encoding="utf-8", newline="\r\n") as file:
-                file.write(self.startup_file_text())
-        elif os.path.exists(path):
-            os.remove(path)
+        import winreg
+
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        value_name = self.startup_registry_value_name()
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                winreg.SetValueEx(key, value_name, 0, winreg.REG_SZ, self.startup_registry_command())
+            else:
+                try:
+                    winreg.DeleteValue(key, value_name)
+                except FileNotFoundError:
+                    pass
 
     def is_run_on_startup_enabled(self):
-        path = self.startup_file_path()
-        return bool(path and os.path.exists(path))
+        import winreg
+
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        value_name = self.startup_registry_value_name()
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ) as key:
+                winreg.QueryValueEx(key, value_name)
+                return True
+        except FileNotFoundError:
+            return False
 
     def reconcile_startup_shortcut_after_first_paint(self):
         requested = self.startup_run_on_startup_requested
         if not requested:
+            try:
+                self.set_run_on_startup(False)
+            except Exception:
+                pass
             return
         if self.is_run_on_startup_enabled():
             return
@@ -284,12 +310,77 @@ class AppStateMixin:
                 return pattern
         return None
 
+    def is_razorbeam_site_url(self, link):
+        try:
+            from urllib.parse import urlparse
+
+            parsed = urlparse(link)
+            host = parsed.netloc.lower().split(":", 1)[0].removeprefix("www.")
+            return host == "razorbeamcollectibles.com"
+        except Exception:
+            return "razorbeamcollectibles.com" in str(link).lower()
+
+    def block_razorbeam_site_url(self, link):
+        if not self.is_razorbeam_site_url(link):
+            return False
+        if not getattr(self, "_razorbeam_site_message_logged", False):
+            logger.info("Visiting our site? Hope you like Pokégirls.")
+            self._razorbeam_site_message_logged = True
+        return True
+
     def is_blacklisted_url(self, link):
         pattern = self.blacklisted_pattern_for(link)
         if not pattern:
             return False
         logger.info(f"Blocked blacklisted URL ({pattern}): {link}")
         return True
+
+    def set_cookie_combo_value(self, value):
+        value = value or "None"
+        index = self.dd_cookies.findData(value)
+        if index < 0:
+            index = self.dd_cookies.findData("None")
+        blocked = self.dd_cookies.blockSignals(True)
+        self.dd_cookies.setCurrentIndex(index if index >= 0 else 0)
+        self.dd_cookies.blockSignals(blocked)
+
+    def on_cookie_selection_changed(self, index):
+        value = self.dd_cookies.itemData(index) or "None"
+        if value == BROWSE_COOKIE_BROWSER_VALUE:
+            self.select_cookie_browser_exe()
+            return
+        self.config["general"]["cookies"] = value
+        self.reset_last_clipboard()
+        self.test_cookie(value)
+
+    def select_cookie_browser_exe(self):
+        previous = self.config["general"].get("cookies", "None")
+        initial_dir = self.config["general"].get("last_browser_dir") or str(Path.home())
+        file_path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Select Browser Executable",
+            initial_dir,
+            "Executable Files (*.exe);;All files (*.*)",
+        )
+        if not file_path:
+            self.set_cookie_combo_value(previous)
+            return
+        inferred = infer_cookie_browser_from_exe(file_path)
+        if not inferred:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Browser Cookies",
+                "Could not identify a supported cookie backend from that executable.",
+            )
+            self.set_cookie_combo_value(previous)
+            return
+        self.last_browser_dir = os.path.dirname(file_path)
+        self.config["general"]["last_browser_dir"] = self.last_browser_dir
+        self.config["general"]["cookies"] = inferred
+        self.set_cookie_combo_value(inferred)
+        self.reset_last_clipboard()
+        logger.info(f"Cookie browser selected from executable: {os.path.basename(file_path)} -> {inferred}.")
+        self.test_cookie(inferred)
 
     def open_site_blacklist_dialog(self):
         dialog = QtWidgets.QDialog(self)
@@ -347,7 +438,17 @@ class AppStateMixin:
                 try:
                     COOKIES_DIR.mkdir(parents=True, exist_ok=True)
                     cookie_path = COOKIES_DIR / f"{self.browser_name}.txt"
-                    cookie_jar = extract_cookies_from_browser(self.browser_name)
+                    extractor_browser = self.browser_name
+                    extractor_profile = None
+                    if self.browser_name == "waterfox":
+                        extractor_browser = "firefox"
+                        extractor_profile = _waterfox_profile_path()
+                        if extractor_profile is None:
+                            raise RuntimeError("Waterfox profile with cookies.sqlite was not found.")
+                    cookie_jar = extract_cookies_from_browser(
+                        extractor_browser,
+                        profile=str(extractor_profile) if extractor_profile else None,
+                    )
                     cookie_jar.save(str(cookie_path), ignore_discard=True, ignore_expires=True)
                     QtCore.QMetaObject.invokeMethod(self.label, "setText", QtCore.Qt.ConnectionType.QueuedConnection, QtCore.Q_ARG(str, "✔"))
                     QtCore.QMetaObject.invokeMethod(self.label, "setStyleSheet", QtCore.Qt.ConnectionType.QueuedConnection, QtCore.Q_ARG(str, f"color: {ui_color('success')};"))
@@ -403,6 +504,7 @@ class AppStateMixin:
             )
             logger.error("Config file error.", exc_info=True)
             QtWidgets.QApplication.exit()
+            return
 
         update_ytdlp = self.config["general"].get("update_ytdlp")
         self.config["general"]["update_ytdlp"] = False if update_ytdlp is None else update_ytdlp
@@ -426,7 +528,7 @@ class AppStateMixin:
         font_size_mode = max(0, min(3, self.config["general"].get("font_size_mode", 0)))
         self.dd_font_size.setCurrentIndex(font_size_mode)
         self.apply_font_size(font_size_mode)
-        self.sb_default_sleep.setValue(int(float(self.config["general"].get("default_sleep_seconds", 1) or 1)))
+        self.sb_default_sleep.setValue(float(self.config["general"].get("default_sleep_seconds", 1.0) or 0.0))
         self.cb_utc_filename.setChecked(self.config["general"].get("utc_filenames_only", False))
         self.cb_4chan_filename.setChecked(self.config["general"].get("4chan_only_filename", False))
         self.cb_4chan_utc_filename.setChecked(self.config["general"].get("4chan_utc_filenames", False))
@@ -501,7 +603,7 @@ class AppStateMixin:
                     available.x() + max(0, (available.width() - self.width()) // 2),
                     available.y() + max(0, (available.height() - self.height()) // 2),
                 )
-        self.dd_cookies.setCurrentText(self.config["general"].get("cookies", "None"))
+        self.set_cookie_combo_value(self.config["general"].get("cookies", "None"))
         self.dd_filename.setCurrentIndex(self.config["general"].get("filename_format", 0))
         self.dd_date.setCurrentIndex(self.config["general"].get("date_format", 0))
 
@@ -572,7 +674,7 @@ class AppStateMixin:
                             else progress_bar_stylesheet()
                         )
                     continue
-                if index == TreeColumn.SPEED:
+                if isinstance(index, int) and index >= self.tw.columnCount():
                     continue
                 if index == TreeColumn.TITLE:
                     update = item.data(0, ItemRoles.LinkRole) or update
