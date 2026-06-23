@@ -73,6 +73,41 @@ class DepWorker(QThread):
             self.progress.emit(DEPENDENCY_NOTICE.format(path=str(BIN_DIR)))
             self.notice_emitted = True
 
+    def _python_command(self) -> list[str]:
+        if not getattr(sys, "frozen", False):
+            return [sys.executable]
+
+        candidates: list[list[str]] = []
+        env_python = os.environ.get("RBD_PYTHON")
+        if env_python:
+            candidates.append([env_python])
+
+        if shutil.which("py"):
+            candidates.extend((["py", "-3.11"], ["py", "-3.12"], ["py", "-3.13"]))
+
+        for name in ("python3.11", "python3.12", "python3.13", "python"):
+            if shutil.which(name):
+                candidates.append([name])
+
+        for command in candidates:
+            try:
+                result = sp.run(
+                    [*command, "-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"],
+                    stdout=sp.DEVNULL,
+                    stderr=sp.DEVNULL,
+                    timeout=10,
+                    creationflags=sp.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+                )
+            except Exception:
+                continue
+            if result.returncode == 0:
+                return command
+
+        raise RuntimeError(
+            "Python 3.11 or newer is required to install runtime dependencies. "
+            "Install Python, or launch the source version with LaunchRazorbeamDownloader.bat."
+        )
+
     @staticmethod
     def _usable_binary(path: Path) -> bool:
         try:
@@ -91,6 +126,7 @@ class DepWorker(QThread):
 
     def _prune_old_python_dependency_slots(self, keep: Path):
         if not PY_DEPS_ROOT.exists():
+            self.progress.emit("Python dependency installer: no old dependency slots to clean.")
             return
         root = PY_DEPS_ROOT.resolve()
         keep = keep.resolve()
@@ -105,6 +141,7 @@ class DepWorker(QThread):
             if root not in resolved.parents:
                 logger.warning(f"Refusing to remove dependency directory outside appdata root: {resolved}")
                 continue
+            self.progress.emit(f"Python dependency installer: checking old slot {path.name}...")
             try:
                 shutil.rmtree(resolved)
                 removed += 1
@@ -117,6 +154,8 @@ class DepWorker(QThread):
                     permission_warning_emitted = True
         if removed:
             self.progress.emit(f"Cleaned {removed} old Python dependency slot(s) from appdata")
+        else:
+            self.progress.emit("Python dependency installer: no old dependency slots removed.")
 
     def _check_missing_dependencies(self):
         system_os = platform.system()
@@ -260,9 +299,11 @@ class DepWorker(QThread):
 
         self.progress.emit("Updating Python dependencies via pip: nightly yt-dlp, gallery-dl, curl-cffi, pillow, playwright")
         try:
+            python_command = self._python_command()
+            self.progress.emit(f"Python dependency installer: using {' '.join(python_command)}")
             self._active_process = sp.Popen(
                 [
-                    sys.executable, "-m", "pip", "install", "--upgrade", "--pre",
+                    *python_command, "-m", "pip", "install", "--upgrade", "--pre",
                     "--progress-bar", "raw", "--target", str(target_dir), *specs,
                 ],
                 stdout=sp.PIPE, stderr=sp.STDOUT, text=True, bufsize=1, creationflags=flags
@@ -287,6 +328,7 @@ class DepWorker(QThread):
             finalizing_announced = False
             pip_success_seen_at = None
             pip_success_after_stall = False
+            progress_stop = threading.Event()
 
             def emit_dependency_progress(label: str, bucket: int) -> None:
                 bucket = max(0, min(100, (int(bucket) // 5) * 5))
@@ -308,10 +350,23 @@ class DepWorker(QThread):
             for label, _ in dependency_labels:
                 emit_dependency_progress(label, 0)
 
+            def dependency_progress_heartbeat():
+                while not progress_stop.wait(1.0):
+                    process = self._active_process
+                    if process is None or process.poll() is not None:
+                        return
+                    for label, _ in dependency_labels:
+                        if dependency_buckets.get(label, 0) < 95:
+                            emit_dependency_progress(label, dependency_buckets.get(label, 0) + 5)
+
+            threading.Thread(target=dependency_progress_heartbeat, daemon=True).start()
+
             while True:
                 try:
                     raw_line = line_queue.get(timeout=1.0)
                 except queue.Empty:
+                    if self._active_process.poll() is not None:
+                        break
                     active_label = dependency_labels[active_dependency_index][0]
                     if self._active_process.poll() is None and dependency_buckets.get(active_label, 0) < 95:
                         emit_dependency_progress(active_label, dependency_buckets.get(active_label, 0) + 5)
@@ -397,23 +452,33 @@ class DepWorker(QThread):
                             )
                 if stream_done and self._active_process.poll() is not None:
                     break
+            progress_stop.set()
             if not finalizing_announced:
                 self.progress.emit("Installing Python dependencies via pip: 95% (finalizing)")
-            try:
-                if self._active_process.poll() is None:
-                    self._active_process.wait(timeout=10)
-            except sp.TimeoutExpired as e:
-                if pip_success_seen_at:
-                    self.progress.emit(
-                        "Installing Python dependencies via pip: finalizer timed out after success; validating installed packages..."
-                    )
-                    self._active_process.kill()
-                    self._active_process.wait(timeout=10)
-                    pip_success_after_stall = True
-                else:
-                    self._active_process.kill()
-                    self._active_process.wait(timeout=10)
-                    raise TimeoutError("pip did not exit after dependency installation") from e
+            if self._active_process.poll() is None:
+                wait_started = time.monotonic()
+                while self._active_process.poll() is None:
+                    elapsed = int(time.monotonic() - wait_started)
+                    if elapsed and elapsed % 5 == 0:
+                        self.progress.emit(
+                            "Python dependency installer: still working; waiting for pip to finish finalizing..."
+                        )
+                    try:
+                        self._active_process.wait(timeout=1)
+                    except sp.TimeoutExpired:
+                        pass
+                    if time.monotonic() - wait_started > 10:
+                        if pip_success_seen_at:
+                            self.progress.emit(
+                                "Installing Python dependencies via pip: finalizer timed out after success; validating installed packages..."
+                            )
+                            self._active_process.kill()
+                            self._active_process.wait(timeout=10)
+                            pip_success_after_stall = True
+                            break
+                        self._active_process.kill()
+                        self._active_process.wait(timeout=10)
+                        raise TimeoutError("pip did not exit after dependency installation")
             p = self._active_process
             self._active_process = None
             if p.returncode == 0 or pip_success_after_stall:
@@ -425,14 +490,18 @@ class DepWorker(QThread):
                         "Python dependency validation failed; missing "
                         + ", ".join(missing_packages)
                     )
+                self.progress.emit("Python dependency installer: dependency files validated.")
+                self.progress.emit("Python dependency installer: refreshing dependency cache...")
                 reset_python_deps_dir_cache()
                 ensure_python_deps_path()
                 reset_downloaded_dependency_modules()
                 app_workers = sys.modules.get("app_workers")
                 if app_workers is not None:
                     setattr(app_workers, "_DOWNLOAD_WORKER_CLS", None)
+                self.progress.emit("Python dependency installer: dependency cache refreshed.")
                 self.progress.emit("Cleaning old Python dependency slots...")
                 self._prune_old_python_dependency_slots(target_dir)
+                self.progress.emit("Python dependency installer: reading yt-dlp version metadata...")
                 version, channel = self._yt_dlp_metadata(target_dir)
                 self.progress.emit(f"Python dependencies updated: yt-dlp {version} ({channel})")
                 logger.info("Python dependency pip update successful.")
