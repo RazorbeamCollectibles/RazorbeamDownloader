@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import inspect
 import logging
 import threading
 import time
@@ -167,6 +168,36 @@ def _install_external_process_patch() -> None:
         _EXTERNAL_POPEN_PATCHED = True
 
 
+
+
+def _is_sadpanda_http_retry_sleep(worker, context, seconds) -> bool:
+    if worker is None or context != "gallery":
+        return False
+    try:
+        delay = float(seconds)
+    except Exception:
+        return False
+    if delay <= 0 or delay > 10:
+        return False
+    try:
+        from url_rules import is_ehentai_url
+        if not is_ehentai_url(getattr(worker, "link", "")):
+            return False
+    except Exception:
+        return False
+    try:
+        for frame in inspect.stack(context=0)[2:12]:
+            filename = (frame.filename or "").replace("/", "\\").lower()
+            if filename.endswith("gallery_dl\\downloader\\http.py") and frame.function == "_download_impl":
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _sadpanda_retry_message(worker) -> str:
+    return f"Download ({worker.id}) SadPanda image host timed out. Retrying current image in 10 seconds..."
+
 def _install_sleep_patch() -> None:
     global _SLEEP_PATCHED
     with _SLEEP_PATCH_LOCK:
@@ -178,7 +209,13 @@ def _install_sleep_patch() -> None:
             if worker is None:
                 return _ORIGINAL_TIME_SLEEP(seconds)
             context = getattr(_SLEEP_LOCAL, "context", "native")
-            if getattr(_SLEEP_LOCAL, "fixed_internal", False):
+            sadpanda_http_retry_sleep = (
+                not getattr(_SLEEP_LOCAL, "fixed_internal", False)
+                and _is_sadpanda_http_retry_sleep(worker, context, seconds)
+            )
+            if sadpanda_http_retry_sleep:
+                target = 10.0
+            elif getattr(_SLEEP_LOCAL, "fixed_internal", False):
                 target = max(0.0, float(seconds))
             elif context == "gallery":
                 target = max(0.0, float(getattr(worker, "sleep_seconds", seconds)))
@@ -196,7 +233,9 @@ def _install_sleep_patch() -> None:
                 if not fixed_internal and getattr(worker, "_skip_next_gallery_sleep", False):
                     worker._skip_next_gallery_sleep = False
                     return
-                if not fixed_internal:
+                if sadpanda_http_retry_sleep:
+                    logger.info(_sadpanda_retry_message(worker))
+                elif not fixed_internal:
                     logger.info(f"Download ({worker.id}) Sleeping {target:g} second{'s' if target != 1 else ''} (download).")
             deadline = time.monotonic() + target
             while True:

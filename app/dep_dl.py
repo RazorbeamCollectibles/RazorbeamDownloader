@@ -17,7 +17,6 @@ import requests
 from PySide6.QtCore import QThread, Signal
 
 from utils import (
-    ROOT,
     RESOURCE_ROOT,
     BIN_DIR,
     PY_DEPS_ROOT,
@@ -25,12 +24,13 @@ from utils import (
     reset_downloaded_dependency_modules,
     reset_python_deps_dir_cache,
 )
+from uv_runtime import ensure_uv
 import subprocess as sp
 
 logger = logging.getLogger(__name__)
 
 os.environ["PATH"] += os.pathsep + str(BIN_DIR)
-os.environ["PATH"] += os.pathsep + str(RESOURCE_ROOT / "bin")  # old version compatibility
+os.environ["PATH"] += os.pathsep + str(RESOURCE_ROOT / "bin")
 
 BINARIES = {
     "Windows": {
@@ -107,6 +107,28 @@ class DepWorker(QThread):
             "Python 3.11 or newer is required to install runtime dependencies. "
             "Install Python, or launch the source version with LaunchRazorbeamDownloader.bat."
         )
+
+    def _python_executable(self) -> str:
+        command = self._python_command()
+        result = sp.run(
+            [*command, "-c", "import sys; print(sys.executable)"],
+            stdout=sp.PIPE,
+            stderr=sp.PIPE,
+            text=True,
+            timeout=10,
+            creationflags=sp.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        )
+        if result.returncode != 0:
+            raise RuntimeError("Could not resolve selected Python executable.")
+        executable = result.stdout.strip()
+        if not executable:
+            raise RuntimeError("Selected Python did not report an executable path.")
+        path = Path(executable)
+        if path.name.lower() == "pythonw.exe":
+            console_python = path.with_name("python.exe")
+            if console_python.is_file():
+                return str(console_python)
+        return executable
 
     @staticmethod
     def _usable_binary(path: Path) -> bool:
@@ -281,8 +303,6 @@ class DepWorker(QThread):
         self.finished.emit()
 
     def update(self):
-        import subprocess as sp
-        import sys
         flags = sp.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
         target_dir = self._new_python_target("official")
@@ -297,37 +317,38 @@ class DepWorker(QThread):
             ("playwright", ("playwright",)),
         )
 
-        self.progress.emit("Updating Python dependencies via pip: nightly yt-dlp, gallery-dl, curl-cffi, pillow, playwright")
+        self.progress.emit("Updating Python dependencies via uv: nightly yt-dlp, gallery-dl, curl-cffi, pillow, playwright")
         try:
-            python_command = self._python_command()
-            self.progress.emit(f"Python dependency installer: using {' '.join(python_command)}")
+            uv_exe = ensure_uv(self.progress.emit)
+            python_executable = self._python_executable()
+            self.progress.emit(f"Python dependency installer: using {python_executable}")
+            self.progress.emit(f"Python dependency installer: using uv at {uv_exe}")
             self._active_process = sp.Popen(
                 [
-                    *python_command, "-m", "pip", "install", "--upgrade", "--pre",
-                    "--progress-bar", "raw", "--target", str(target_dir), *specs,
+                    str(uv_exe), "pip", "install",
+                    "--python", python_executable,
+                    "--target", str(target_dir),
+                    "--upgrade",
+                    "--prerelease", "allow",
+                    *specs,
                 ],
                 stdout=sp.PIPE, stderr=sp.STDOUT, text=True, bufsize=1, creationflags=flags
             )
             line_queue: queue.Queue[str | None] = queue.Queue()
 
-            def read_pip_output():
+            def read_uv_output():
                 try:
                     for raw in self._active_process.stdout or ():
                         line_queue.put(raw)
                 finally:
                     line_queue.put(None)
 
-            threading.Thread(target=read_pip_output, daemon=True).start()
+            threading.Thread(target=read_uv_output, daemon=True).start()
             output_lines = []
-            last_progress_bucket = -5
-            install_packages = []
             install_bucket = 0
             active_dependency_index = 0
             dependency_buckets = {label: -5 for label, _ in dependency_labels}
-            stream_done = False
             finalizing_announced = False
-            pip_success_seen_at = None
-            pip_success_after_stall = False
             progress_stop = threading.Event()
 
             def emit_dependency_progress(label: str, bucket: int) -> None:
@@ -358,6 +379,7 @@ class DepWorker(QThread):
                     for label, _ in dependency_labels:
                         if dependency_buckets.get(label, 0) < 95:
                             emit_dependency_progress(label, dependency_buckets.get(label, 0) + 5)
+                    self.progress.emit(f"Installing Python dependencies via uv: {install_bucket}%")
 
             threading.Thread(target=dependency_progress_heartbeat, daemon=True).start()
 
@@ -367,41 +389,10 @@ class DepWorker(QThread):
                 except queue.Empty:
                     if self._active_process.poll() is not None:
                         break
-                    active_label = dependency_labels[active_dependency_index][0]
-                    if self._active_process.poll() is None and dependency_buckets.get(active_label, 0) < 95:
-                        emit_dependency_progress(active_label, dependency_buckets.get(active_label, 0) + 5)
-                    if install_packages and self._active_process.poll() is None and install_bucket < 95:
+                    if install_bucket < 95:
                         install_bucket = min(95, install_bucket + 5)
-                        index = min(
-                            len(install_packages) - 1,
-                            max(0, (install_bucket * len(install_packages) - 1) // 100),
-                        )
-                        self.progress.emit(
-                            f"Installing Python dependencies via pip: {install_bucket}% "
-                            f"({install_packages[index]})"
-                        )
-                    elif pip_success_seen_at and self._active_process.poll() is None:
-                        elapsed = int(time.monotonic() - pip_success_seen_at)
-                        if elapsed and elapsed % 10 == 0:
-                            self.progress.emit("Installing Python dependencies via pip: finalizing...")
-                        if elapsed > 8:
-                            self.progress.emit(
-                                "Installing Python dependencies via pip: finalizer did not exit after success; validating installed packages..."
-                            )
-                            try:
-                                self._active_process.terminate()
-                                self._active_process.wait(timeout=5)
-                            except Exception:
-                                try:
-                                    self._active_process.kill()
-                                    self._active_process.wait(timeout=5)
-                                except Exception:
-                                    pass
-                            pip_success_after_stall = True
-                            break
                     continue
                 if raw_line is None:
-                    stream_done = True
                     if self._active_process.poll() is not None:
                         break
                     continue
@@ -409,80 +400,34 @@ class DepWorker(QThread):
                 if not line:
                     continue
                 output_lines.append(line)
-                active_label = activate_dependency_from_line(line)
-                progress_match = re.search(r"Progress\s+(\d+)\s+of\s+(\d+)", line, re.IGNORECASE)
-                if progress_match:
-                    downloaded = int(progress_match.group(1))
-                    total = int(progress_match.group(2))
-                    if total > 0:
-                        bucket = min(100, (downloaded * 100 // total) // 5 * 5)
-                        if bucket >= last_progress_bucket + 5 or bucket == 100:
-                            last_progress_bucket = bucket
-                            self.progress.emit(f"Downloading Python dependencies via pip: {bucket}%")
-                            emit_dependency_progress(active_label, bucket)
-                    continue
-                if line.startswith("Successfully installed "):
+                activate_dependency_from_line(line)
+                lowered = line.lower()
+                if "installed" in lowered or "prepared" in lowered or "resolved" in lowered:
+                    install_bucket = min(95, install_bucket + 10)
+                    self.progress.emit(f"Installing Python dependencies via uv: {install_bucket}%")
+                if "installed" in lowered:
                     for label, _ in dependency_labels:
                         emit_dependency_progress(label, 100)
-                    if install_packages:
-                        self.progress.emit("Installing Python dependencies via pip: 95% (finalizing)")
-                        install_packages = []
-                        finalizing_announced = True
-                    pip_success_seen_at = time.monotonic()
-                elif line.startswith((
-                    "Collecting ",
-                    "Using cached ",
-                    "Downloading ",
-                    "Installing collected packages:",
-                    "Requirement already satisfied:",
-                )):
-                    self.progress.emit(f"pip: {line}")
-                    if line.startswith("Downloading "):
-                        last_progress_bucket = -5
-                    elif line.startswith("Installing collected packages:"):
-                        install_packages = [
-                            package.strip()
-                            for package in line.split(":", 1)[1].split(",")
-                            if package.strip()
-                        ]
-                        install_bucket = 0
-                        if install_packages:
-                            self.progress.emit(
-                                f"Installing Python dependencies via pip: 0% ({install_packages[0]})"
-                            )
-                if stream_done and self._active_process.poll() is not None:
-                    break
+                self.progress.emit(f"uv: {line}")
             progress_stop.set()
             if not finalizing_announced:
-                self.progress.emit("Installing Python dependencies via pip: 95% (finalizing)")
+                self.progress.emit("Installing Python dependencies via uv: 95% (finalizing)")
             if self._active_process.poll() is None:
                 wait_started = time.monotonic()
                 while self._active_process.poll() is None:
                     elapsed = int(time.monotonic() - wait_started)
                     if elapsed and elapsed % 5 == 0:
                         self.progress.emit(
-                            "Python dependency installer: still working; waiting for pip to finish finalizing..."
+                            "Python dependency installer: still working; waiting for uv to finish finalizing..."
                         )
                     try:
                         self._active_process.wait(timeout=1)
                     except sp.TimeoutExpired:
                         pass
-                    if time.monotonic() - wait_started > 10:
-                        if pip_success_seen_at:
-                            self.progress.emit(
-                                "Installing Python dependencies via pip: finalizer timed out after success; validating installed packages..."
-                            )
-                            self._active_process.kill()
-                            self._active_process.wait(timeout=10)
-                            pip_success_after_stall = True
-                            break
-                        self._active_process.kill()
-                        self._active_process.wait(timeout=10)
-                        raise TimeoutError("pip did not exit after dependency installation")
             p = self._active_process
             self._active_process = None
-            if p.returncode == 0 or pip_success_after_stall:
-                self.progress.emit("Installing Python dependencies via pip: 100%")
+            if p.returncode == 0:
+                self.progress.emit("Installing Python dependencies via uv: 100%")
                 self.progress.emit("Validating Python dependency slot...")
                 missing_packages = self._missing_python_packages(target_dir)
                 if missing_packages:
@@ -504,11 +449,11 @@ class DepWorker(QThread):
                 self.progress.emit("Python dependency installer: reading yt-dlp version metadata...")
                 version, channel = self._yt_dlp_metadata(target_dir)
                 self.progress.emit(f"Python dependencies updated: yt-dlp {version} ({channel})")
-                logger.info("Python dependency pip update successful.")
+                logger.info("Python dependency uv update successful.")
                 return
-            logger.error(f"Python dependency pip update failed:\n{chr(10).join(output_lines)}")
+            logger.error(f"Python dependency uv update failed:\n{chr(10).join(output_lines)}")
         except Exception as e:
-            logger.error(f"Failed to invoke pip for Python dependencies: {e}")
+            logger.error(f"Failed to invoke uv for Python dependencies: {e}")
         finally:
             self._active_process = None
 

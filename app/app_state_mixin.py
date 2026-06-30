@@ -10,6 +10,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from color_theme import halted_progress_bar_stylesheet, progress_bar_stylesheet, reset_colors, sync_active_colors, ui_color
 from color_schemes import ColorSchemesDialog, ensure_default_scheme
+from exhentai_passport import sync_exhentai_passport_cookie_file
 from runtime_support import BROWSE_COOKIE_BROWSER_VALUE, infer_cookie_browser_from_exe
 from sponsorblock import DEFAULT_CATEGORIES as SPONSORBLOCK_DEFAULT_CATEGORIES
 from utils import COOKIES_DIR, RESOURCE_ROOT, ROOT, ItemRoles, TreeColumn, ensure_python_deps_path, load_toml, save_toml, saved_file_identity
@@ -103,8 +104,13 @@ class AppStateMixin:
             self.config["general"]["geometry"] = []
         self.config["general"]["always_ontop"] = self.cb_ontop.isChecked()
         self.config["general"]["font_size_mode"] = self.dd_font_size.currentIndex()
+        self.config["general"]["filesize_format"] = self.dd_filesize_format.currentData() or "binary"
         self.config["general"]["default_sleep_seconds"] = float(self.sb_default_sleep.value())
         self.config["general"]["utc_filenames_only"] = self.cb_utc_filename.isChecked()
+        self.config["general"]["instagram_social_filename"] = self.cb_instagram_social_filename.isChecked()
+        self.config["general"]["twitter_social_filename"] = self.cb_twitter_social_filename.isChecked()
+        self.config["general"]["sadpanda_disable_date"] = self.cb_sadpanda_disable_date.isChecked()
+        self.config["general"]["filename_character_limit"] = max(25, min(180, int(self.sb_filename_character_limit.value())))
         self.config["general"]["4chan_only_filename"] = self.cb_4chan_filename.isChecked()
         self.config["general"]["4chan_utc_filenames"] = self.cb_4chan_utc_filename.isChecked()
         self.config["general"]["4chan_print_date"] = self.cb_4chan_print_date.isChecked()
@@ -453,6 +459,11 @@ class AppStateMixin:
                     QtCore.QMetaObject.invokeMethod(self.label, "setText", QtCore.Qt.ConnectionType.QueuedConnection, QtCore.Q_ARG(str, "✔"))
                     QtCore.QMetaObject.invokeMethod(self.label, "setStyleSheet", QtCore.Qt.ConnectionType.QueuedConnection, QtCore.Q_ARG(str, f"color: {ui_color('success')};"))
                     logger.info(f"Successfully extracted cookies from {self.browser_name} to {cookie_path}")
+                    passport_result = sync_exhentai_passport_cookie_file(cookie_path)
+                    if passport_result.changed:
+                        logger.info(passport_result.message)
+                    elif passport_result.status == "invalid_forum_cookies":
+                        logger.info(f"ExHentai passport: {passport_result.message}")
                     if self.should_announce_ready:
                         logger.info("Razorbeam Downloader is ready for use.")
                     success = True
@@ -528,8 +539,22 @@ class AppStateMixin:
         font_size_mode = max(0, min(3, self.config["general"].get("font_size_mode", 0)))
         self.dd_font_size.setCurrentIndex(font_size_mode)
         self.apply_font_size(font_size_mode)
-        self.sb_default_sleep.setValue(float(self.config["general"].get("default_sleep_seconds", 1.0) or 0.0))
+        filesize_format = self.config["general"].get("filesize_format", "binary")
+        filesize_idx = self.dd_filesize_format.findData(filesize_format)
+        self.dd_filesize_format.setCurrentIndex(filesize_idx if filesize_idx >= 0 else 0)
+        self.sb_default_sleep.setValue(float(self.config["general"].get("default_sleep_seconds", 1.25) or 0.0))
         self.cb_utc_filename.setChecked(self.config["general"].get("utc_filenames_only", False))
+        self.cb_instagram_social_filename.setChecked(self.config["general"].get("instagram_social_filename", True))
+        self.cb_twitter_social_filename.setChecked(self.config["general"].get("twitter_social_filename", True))
+        self.cb_sadpanda_disable_date.setChecked(self.config["general"].get("sadpanda_disable_date", False))
+        filename_character_limit = self.config["general"].get("filename_character_limit", 100)
+        try:
+            filename_character_limit = int(filename_character_limit)
+        except (TypeError, ValueError):
+            filename_character_limit = 100
+        filename_character_limit = max(25, min(180, filename_character_limit))
+        self.config["general"]["filename_character_limit"] = filename_character_limit
+        self.sb_filename_character_limit.setValue(filename_character_limit)
         self.cb_4chan_filename.setChecked(self.config["general"].get("4chan_only_filename", False))
         self.cb_4chan_utc_filename.setChecked(self.config["general"].get("4chan_utc_filenames", False))
         self.cb_4chan_print_date.setChecked(self.config["general"].get("4chan_print_date", False))
@@ -701,9 +726,16 @@ class AppStateMixin:
                 if index == TreeColumn.TITLE:
                     item.setData(TreeColumn.TITLE, ItemRoles.SortValueRole, str(update).lower())
                 elif index == TreeColumn.SIZE:
-                    match = re.match(r"([\d.]+)\s*(KB|MB|GB)", str(update), re.I)
+                    match = re.match(r"([\d.]+)\s*(KiB|MiB|GiB|KB|MB|GB)", str(update), re.I)
                     if match:
-                        factor = {"KB": 1_000, "MB": 1_000_000, "GB": 1_000_000_000}[match.group(2).upper()]
+                        factor = {
+                            "KIB": 1024,
+                            "MIB": 1024 * 1024,
+                            "GIB": 1024 * 1024 * 1024,
+                            "KB": 1_000,
+                            "MB": 1_000_000,
+                            "GB": 1_000_000_000,
+                        }[match.group(2).upper()]
                         item.setData(TreeColumn.SIZE, ItemRoles.SortValueRole, float(match.group(1)) * factor)
         except AttributeError:
             logger.info(f"Download ({item.data(0, ItemRoles.IdRole)}) no longer exists")

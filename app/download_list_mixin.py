@@ -8,7 +8,8 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from color_theme import halted_progress_bar_stylesheet, progress_bar_stylesheet
 from ui.option_widgets import SelectAllDoubleSpinBox
-from utils import ItemRoles, TreeColumn
+from url_rules import is_ehentai_url
+from utils import ItemRoles, RESOURCE_ROOT, TreeColumn
 
 logger = logging.getLogger(__name__)
 _QTA_MODULE = None
@@ -75,7 +76,7 @@ class DownloadListMixin:
             if current_sleep is None and worker is not None:
                 current_sleep = getattr(worker, "sleep_seconds", None)
             if current_sleep is None:
-                current_sleep = float(self.config["general"].get("default_sleep_seconds", 1.0) or 1.0)
+                current_sleep = float(self.config["general"].get("default_sleep_seconds", 1.25) or 1.25)
             sleep_action = menu.addAction(f"Sleep timer ({float(current_sleep):g}s)")
             action = menu.exec(self.tw.viewport().mapToGlobal(position))
 
@@ -92,6 +93,10 @@ class DownloadListMixin:
             elif action == resume_row_action:
                 self.resume_download_item(item)
             elif action == sleep_action:
+                if is_ehentai_url(item_link):
+                    self.show_sadpanda_sleep_locked_dialog()
+                    logger.info(f"Download ({item.data(0, ItemRoles.IdRole)}) SadPanda sleep timer change blocked by site timeout policy.")
+                    return
                 seconds, ok = self.ask_sleep_timer_seconds(float(current_sleep))
                 if ok:
                     item.setData(0, ItemRoles.SleepSecondsRole, seconds)
@@ -129,6 +134,29 @@ class DownloadListMixin:
         spinbox.selectAll()
         ok = dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted
         return spinbox.value(), ok
+
+    def show_sadpanda_sleep_locked_dialog(self):
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle("Sleep timer locked")
+        layout = QtWidgets.QVBoxLayout(dialog)
+
+        image_path = RESOURCE_ROOT / "assets" / "sadpanda.jpg"
+        image_label = QtWidgets.QLabel(dialog)
+        pixmap = QtGui.QPixmap(str(image_path))
+        if not pixmap.isNull():
+            image_label.setPixmap(pixmap.scaled(240, 180, QtCore.Qt.AspectRatioMode.KeepAspectRatio, QtCore.Qt.TransformationMode.SmoothTransformation))
+            image_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+            layout.addWidget(image_label)
+
+        message = QtWidgets.QLabel("Cannot change sleep timer for SadPanda due to site timeout policy.", dialog)
+        message.setWordWrap(True)
+        message.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(message)
+
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Ok, dialog)
+        buttons.accepted.connect(dialog.accept)
+        layout.addWidget(buttons)
+        dialog.exec()
 
     def cancel_download_item(self, item):
         item_id = item.data(0, ItemRoles.IdRole)

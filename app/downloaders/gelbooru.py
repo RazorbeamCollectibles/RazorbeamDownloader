@@ -98,7 +98,7 @@ def download_gelbooru_post(worker, logger) -> bool:
                     (TreeColumn.PROGRESS, percent_str),
                 ]
                 if not self._gelbooru_batch_component_mode:
-                    updates.insert(0, (TreeColumn.SIZE, f"{downloaded_size / 1_000_000:.2f} MB"))
+                    updates.insert(0, (TreeColumn.SIZE, self._format_file_size(downloaded_size)))
                 self.signals.progress.emit(self.item, updates)
         self._created_files.append(out_path)
         if self._gelbooru_batch_component_mode:

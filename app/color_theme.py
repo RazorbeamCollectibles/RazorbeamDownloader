@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6 import QtGui, QtWidgets
 
 
 UI_COLOR_DEFS = (

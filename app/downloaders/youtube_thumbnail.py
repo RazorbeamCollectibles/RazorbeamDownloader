@@ -335,16 +335,16 @@ def apply_youtube_generated_thumbnail(worker, logger) -> None:
     video_id = youtube_video_id(self.link)
     timestamp, used_random_fallback = dearrow_thumbnail_selection(self, video_id, duration)
     if timestamp is None:
-        logger.info(f"Download ({self.id}) DeArrow: No usable community cover found. Keeping original video thumbnail.")
+        logger.info(f"Download ({self.id}) DeArrow: Usable community cover not found. Keeping original video thumbnail.")
         return
     if used_random_fallback:
-        logger.info(f"Download ({self.id}) DeArrow: No usable community cover found. Using random thumbnail as fallback.")
+        logger.info(f"Download ({self.id}) DeArrow: Usable community cover not found. Using random thumbnail as fallback.")
     timestamp = max(0.0, min(float(timestamp), max(0.0, duration - 0.1)))
 
     logger.info(f"Download ({self.id}) DeArrow: Fetching community thumbnail for timestamp {timestamp:.1f}s.")
     thumbnail_path = fetch_dearrow_thumbnail(self, video_id, timestamp, video_path)
     if not thumbnail_path:
-        logger.info(f"Download ({self.id}) DeArrow: No usable community cover found. Keeping original video thumbnail.")
+        logger.info(f"Download ({self.id}) DeArrow: Usable community cover not found. Keeping original video thumbnail.")
         return
     logger.info(f"Download ({self.id}) DeArrow: Community thumbnail retrieved. Injecting via ffmpeg.")
     try:

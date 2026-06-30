@@ -10,6 +10,7 @@ from PySide6 import QtCore, QtWidgets
 from color_theme import progress_bar_stylesheet
 from app_ui_builder import DownloadTreeItem
 
+from url_rules import normalize_mirror_url
 from utils import ItemRoles, TreeColumn
 
 logger = logging.getLogger(__name__)
@@ -191,7 +192,7 @@ class ClipboardUrlMixin:
                     continue
                 part = part.rstrip(".,;")
                 if part:
-                    urls.append(part)
+                    urls.append(normalize_mirror_url(part))
         return urls
 
     def youtube_video_id_from_url(self, link):
@@ -219,6 +220,7 @@ class ClipboardUrlMixin:
             return False
 
     def canonical_download_key(self, link):
+        link = normalize_mirror_url(link)
         video_id = self.youtube_video_id_from_url(link)
         if video_id:
             return f"youtube:{video_id}"

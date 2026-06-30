@@ -356,11 +356,7 @@ def download_page_mp4(worker, logger, worker_logger_cls, silent_if_unavailable: 
                             percent_str = f"{downloaded_size / total_size * 100:.1f}%" if total_size else "N/A"
                             elapsed = time.time() - start_time
                             speed = downloaded_size / elapsed if elapsed > 0 else 0
-                            size_str = (
-                                f"{downloaded_size / 1000:.2f} KB"
-                                if downloaded_size < 1_000_000
-                                else f"{downloaded_size / 1_000_000:.2f} MB"
-                            )
+                            size_str = self._format_file_size(downloaded_size)
                             self.signals.progress.emit(self.item, [
                                 (TreeColumn.SIZE, size_str),
                                 (TreeColumn.PROGRESS, percent_str),

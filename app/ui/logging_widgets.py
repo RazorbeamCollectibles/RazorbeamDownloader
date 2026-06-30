@@ -112,6 +112,7 @@ class HtmlFormatter(logging.Formatter):
                 (r'(?i:\bincomplete\b)', error_color),
                 (r'(?i:\brejected\b)', error_color),
                 (r'(?i:\bnot found\b)', error_color),
+                (r'(?i:\bnot installed\b)', error_color),
                 (r'\bALERT:', alert_color),
                 (r'(?i:this program does not have permission)', alert_color),
                 (r'(?i:SponsorBlock)', alert_color),

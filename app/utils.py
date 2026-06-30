@@ -1,11 +1,12 @@
 from pathlib import Path
+import importlib.machinery
 import os
 import sys
 
 from PySide6 import QtCore
 
 _LOCAL_APPDATA = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
-LOCAL_DATA_DIR = _LOCAL_APPDATA / "RazorbeamDownloader"
+LOCAL_DATA_DIR = _LOCAL_APPDATA / "RazorbeamCollectibles" / "RazorbeamDownloader"
 RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
 ROOT = LOCAL_DATA_DIR if getattr(sys, "frozen", False) else Path(__file__).parent
 ROOT.mkdir(parents=True, exist_ok=True)
@@ -15,6 +16,41 @@ COOKIES_DIR = BIN_DIR / "cookies"
 for _runtime_dir in (LOCAL_DATA_DIR, BIN_DIR, PY_DEPS_ROOT, COOKIES_DIR, BIN_DIR / "color_schemes"):
     _runtime_dir.mkdir(parents=True, exist_ok=True)
 _PY_DEPS_DIR = None
+
+
+def _has_compatible_extension(path, package, stem):
+    package_dir = path / package
+    suffixes = tuple(importlib.machinery.EXTENSION_SUFFIXES)
+    if not package_dir.is_dir():
+        return False
+    for suffix in suffixes:
+        if (package_dir / f"{stem}{suffix}").is_file():
+            return True
+    return False
+
+
+def _compiled_extensions_are_compatible(path):
+    suffixes = tuple(importlib.machinery.EXTENSION_SUFFIXES)
+    py_tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+    try:
+        extensions = list(path.rglob("*.pyd"))
+    except OSError:
+        return False
+    for extension in extensions:
+        name = extension.name.lower()
+        if ".cp" in name and f".{py_tag}" not in name:
+            return False
+        if not name.endswith(suffixes):
+            return False
+    return True
+
+
+def _has_compatible_compiled_dependencies(path):
+    return (
+        _has_compatible_extension(path, "PIL", "_imaging")
+        and _has_compatible_extension(path, "curl_cffi", "_wrapper")
+        and _compiled_extensions_are_compatible(path)
+    )
 
 
 def _is_complete_python_deps_dir(path):
@@ -27,7 +63,11 @@ def _is_complete_python_deps_dir(path):
         Path("requests") / "__init__.py",
     )
     try:
-        return path.is_dir() and all((path / marker).is_file() for marker in required)
+        return (
+            path.is_dir()
+            and all((path / marker).is_file() for marker in required)
+            and _has_compatible_compiled_dependencies(path)
+        )
     except OSError:
         return False
 

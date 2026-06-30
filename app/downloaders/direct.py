@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 
 from booru import is_booru_media_url, media_referer, resolve_full_media_url
-from downloaders.filename import get_unique_path
+from downloaders.filename import format_file_size, get_unique_path
 from filename_rules import apply_date_format, basic_utc_filename
 from http_client import chrome_media_headers, curl_requests
 from runtime_support import looks_like_http2_stream_failure
@@ -127,10 +127,9 @@ def direct_download(worker, fourchan_lock, logger) -> bool:
                         out_file.write(buffer)
                         if total_size > 0:
                             percent_str = f"{(downloaded_size / total_size) * 100:.1f}%"
-                            size_str = (
-                                f"{downloaded_size / 1000:.2f} KB"
-                                if downloaded_size < 1_000_000
-                                else f"{downloaded_size / 1_000_000:.2f} MB"
+                            size_str = format_file_size(
+                                downloaded_size,
+                                worker.config.get("general", {}).get("filesize_format", "binary"),
                             )
                         else:
                             percent_str = "N/A"

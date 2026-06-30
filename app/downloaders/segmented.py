@@ -254,7 +254,7 @@ def download_segmented_site(worker, logger):
 
                         self.signals.progress.emit(self.item, [
                             (TreeColumn.PROGRESS, percent),
-                            (TreeColumn.SIZE, format_file_size(total_bytes)),
+                            (TreeColumn.SIZE, self._format_file_size(total_bytes)),
                             (TreeColumn.STATUS, "⏳"),
                         ])
                     return
@@ -313,6 +313,8 @@ def download_segmented_site(worker, logger):
         "-f", "concat",
         "-safe", "0",
         "-i", "input.txt",
+        "-map", "0",
+        "-map_metadata", "0",
         "-c", "copy",
         str(final_output_path.resolve())
     ]
@@ -330,15 +332,8 @@ def download_segmented_site(worker, logger):
         if result.returncode != 0:
             raise subprocess.CalledProcessError(result.returncode, ffmpeg_cmd, stderr=result.stderr)
 
-        # Format final file size display
-        final_size = final_output_path.stat().st_size
-        if final_size < 1_000_000:
-            size_str = f"{final_size / 1000:.2f} KB"
-        else:
-            size_str = f"{final_size / 1_000_000:.2f} MB"
-
         self.signals.progress.emit(self.item, [
-            (TreeColumn.SIZE, size_str),
+            (TreeColumn.SIZE, self._format_file_size(final_output_path.stat().st_size)),
             (TreeColumn.PROGRESS, "100%"),
             (TreeColumn.STATUS, "✅"),
         ])

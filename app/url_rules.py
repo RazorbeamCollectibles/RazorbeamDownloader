@@ -1,4 +1,4 @@
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlunparse
 
 
 def _host_from_codes(*codes: int) -> str:
@@ -15,7 +15,10 @@ EXTRACTOR_MANAGED_HOST_PARTS = (
     _host_from_codes(121, 111, 117, 112, 111, 114, 110, 46, 99, 111, 109),
 )
 CHROME_HEADER_HOST_PARTS = (PRIORITY_HLS_HOST,)
-TWITTER_HOSTS = ("twitter.com", "x.com", "t.co")
+TWITTER_MIRROR_HOSTS = ("fixvx.com", "fixupx.com", "vxtwitter.com", "nitter.net")
+INSTAGRAM_MIRROR_HOSTS = ("kkinstagram.com",)
+TWITTER_HOSTS = ("twitter.com", "x.com", "t.co", *TWITTER_MIRROR_HOSTS)
+EHENTAI_HOSTS = ("e-hentai.org", "exhentai.org", "g.e-hentai.org")
 AUTH_GATED_PROFILE_HOSTS = (
     _host_from_codes(111, 110, 108, 121, 102, 97, 110, 115, 46, 99, 111, 109),
 )
@@ -27,6 +30,19 @@ SEGMENTED_PROXY_HOSTS = (
 
 def _host(link: str) -> str:
     return urlparse(link).netloc.lower().lstrip("www.")
+
+
+def normalize_mirror_url(link: str) -> str:
+    try:
+        parsed = urlparse(str(link or "").strip())
+        host = parsed.netloc.lower().lstrip("www.")
+        if host in TWITTER_MIRROR_HOSTS:
+            return urlunparse(parsed._replace(scheme=parsed.scheme or "https", netloc="x.com"))
+        if host in INSTAGRAM_MIRROR_HOSTS:
+            return urlunparse(parsed._replace(scheme=parsed.scheme or "https", netloc="www.instagram.com"))
+    except Exception:
+        pass
+    return link
 
 
 def _host_matches(link: str, host_parts: tuple[str, ...]) -> bool:
@@ -60,6 +76,13 @@ def is_youtube_collection_url(link: str) -> bool:
 def is_twitter_url(link: str) -> bool:
     try:
         return _host(link) in TWITTER_HOSTS
+    except Exception:
+        return False
+
+
+def is_ehentai_url(link: str) -> bool:
+    try:
+        return _host(link) in EHENTAI_HOSTS
     except Exception:
         return False
 

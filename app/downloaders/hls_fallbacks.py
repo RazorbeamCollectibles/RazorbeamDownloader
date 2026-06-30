@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from cancellation_runtime import sleep_interruptibly
-from downloaders.filename import get_unique_path, reserve_unique_output_path, sanitize_filename_core
+from downloaders.filename import format_file_size, get_unique_path, reserve_unique_output_path, sanitize_filename_core
 from filename_rules import apply_date_format, basic_utc_filename
 from http_client import add_browser_cookie_header, chrome_html_headers, chrome_media_headers, chrome_session, curl_requests
 from kvs import real_url as kvs_real_url
@@ -135,7 +135,7 @@ def download_encoded_hls(worker, logger, worker_logger_cls, silent_if_unavailabl
                     elapsed = time.time() - start_time
                     speed = downloaded_size / elapsed if elapsed > 0 else 0
                     self.signals.progress.emit(self.item, [
-                        (TreeColumn.SIZE, f"{downloaded_size / 1_000_000:.2f} MB"),
+                        (TreeColumn.SIZE, self._format_file_size(downloaded_size)),
                         (TreeColumn.PROGRESS, percent_str),
                     ])
             self._created_files.append(out_path)
@@ -253,6 +253,8 @@ def download_encoded_hls(worker, logger, worker_logger_cls, silent_if_unavailabl
                 "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
                 "-allowed_extensions", "ALL",
                 "-i", str(playlist_path),
+                "-map", "0",
+                "-map_metadata", "0",
                 "-c", "copy",
                 str(out_path),
             ]
@@ -273,7 +275,7 @@ def download_encoded_hls(worker, logger, worker_logger_cls, silent_if_unavailabl
             self._created_files.append(out_path)
             self._last_saved_path = out_path
             self.signals.progress.emit(self.item, [
-                (TreeColumn.SIZE, f"{out_path.stat().st_size / 1_000_000:.2f} MB"),
+                (TreeColumn.SIZE, self._format_file_size(out_path.stat().st_size)),
                 (TreeColumn.PROGRESS, "100%"),
                 (TreeColumn.STATUS, "✅"),
             ])

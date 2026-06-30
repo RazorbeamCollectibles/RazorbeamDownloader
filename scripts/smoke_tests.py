@@ -51,6 +51,131 @@ class UrlRuleSmokeTests(unittest.TestCase):
         self.assertTrue(ClipboardUrlMixin.is_page_chrome_url(None, "https://about.meta.com/technologies/"))
         self.assertFalse(ClipboardUrlMixin.is_page_chrome_url(None, "https://www.instagram.com/p/DZJO8I0GqhS/"))
 
+    def test_social_embed_mirrors_normalize_to_source_sites(self):
+        from url_rules import is_twitter_url, normalize_mirror_url
+
+        self.assertEqual(
+            normalize_mirror_url("https://fixvx.com/Pres_LouisNap/status/2069430944142913876?s=20"),
+            "https://x.com/Pres_LouisNap/status/2069430944142913876?s=20",
+        )
+        self.assertEqual(
+            normalize_mirror_url("https://fixupx.com/terminalsharker/status/2068988073841447146"),
+            "https://x.com/terminalsharker/status/2068988073841447146",
+        )
+        self.assertEqual(
+            normalize_mirror_url("https://nitter.net/JeremyVineOn5/status/2070110662076874820"),
+            "https://x.com/JeremyVineOn5/status/2070110662076874820",
+        )
+        self.assertEqual(
+            normalize_mirror_url("https://www.kkinstagram.com/reel/DYjtTPZPe0w/?igsh=x"),
+            "https://www.instagram.com/reel/DYjtTPZPe0w/?igsh=x",
+        )
+        self.assertTrue(is_twitter_url("https://fixvx.com/user/status/1"))
+
+    def test_ehentai_gallery_urls_are_detected(self):
+        from download_scheduler import download_lane
+        from url_rules import is_ehentai_url
+
+        urls = (
+            "https://e-hentai.org/g/12345/67890abcde/",
+            "https://exhentai.org/g/12345/67890abcde/",
+            "https://g.e-hentai.org/mpv/12345/67890abcde/",
+        )
+        for url in urls:
+            with self.subTest(url=url):
+                self.assertTrue(is_ehentai_url(url))
+                self.assertEqual(download_lane(url).family, "gallery")
+
+    def test_ehentai_gallery_page_count_parser(self):
+        from ehentai import parse_gallery_page_count
+
+        html = """
+        <tr><td class="gdt1">File Size:</td><td class="gdt2">61.39 MiB</td></tr>
+        <tr><td class="gdt1">Length:</td><td class="gdt2">25 pages</td></tr>
+        """
+        self.assertEqual(parse_gallery_page_count(html), 25)
+
+    def test_ehentai_image_page_url_parser(self):
+        from ehentai import parse_gallery_url_from_image_page
+
+        html = '<a href="https://e-hentai.org/g/4008532/c1698f38c0/">Gallery</a>'
+        self.assertEqual(
+            parse_gallery_url_from_image_page(html, "https://e-hentai.org/s/3e89bf9d8b/4008532-2"),
+            "https://e-hentai.org/g/4008532/c1698f38c0/",
+        )
+
+
+    def test_dplayer_media_urls_are_extracted(self):
+        from downloaders.page_fallbacks import _extract_player_media_urls
+
+        html = """
+        <script>
+        const dp = new DPlayer({
+            video: {
+                quality: [
+                    { name: 'SD', url: '/media/video-480p.mp4', type: 'normal' },
+                    { name: 'HD', url: 'https://cdn.example.test/video-1080p.m3u8', type: 'hls' }
+                ],
+                defaultQuality: 1
+            }
+        });
+        </script>
+        """
+        self.assertEqual(
+            _extract_player_media_urls(html, "https://example.test/watch"),
+            [
+                "https://example.test/media/video-480p.mp4",
+                "https://cdn.example.test/video-1080p.m3u8",
+            ],
+        )
+
+    def test_artplayer_media_urls_are_extracted(self):
+        from downloaders.page_fallbacks import _extract_player_media_urls
+
+        html = """
+        <script>
+        var art = new Artplayer({
+            container: '.artplayer-app',
+            url: '/streams/master.m3u8',
+            quality: [
+                { html: '720P', url: '/streams/720p.mp4' },
+                { html: '1080P', url: 'https://cdn.example.test/1080p.mp4' }
+            ]
+        });
+        </script>
+        """
+        self.assertEqual(
+            _extract_player_media_urls(html, "https://example.test/watch"),
+            [
+                "https://example.test/streams/master.m3u8",
+                "https://example.test/streams/720p.mp4",
+                "https://cdn.example.test/1080p.mp4",
+            ],
+        )
+
+
+    def test_exhentai_passport_copies_forum_cookies(self):
+        from exhentai_passport import sync_exhentai_passport_cookie_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cookie_file = Path(tmp) / "cookies.txt"
+            cookie_file.write_text(
+                "# Netscape HTTP Cookie File\n"
+                ".exhentai.org\tTRUE\t/\tFALSE\t0\tyay\tstale\n"
+                ".exhentai.org\tTRUE\t/\tFALSE\t0\tipb_member_id\t0\n"
+                ".e-hentai.org\tTRUE\t/\tFALSE\t1893456000\tipb_member_id\t12345\n"
+                ".e-hentai.org\tTRUE\t/\tFALSE\t1893456000\tipb_pass_hash\tabcdef\n",
+                encoding="utf-8",
+            )
+
+            result = sync_exhentai_passport_cookie_file(cookie_file)
+            text = cookie_file.read_text(encoding="utf-8")
+
+        self.assertTrue(result.changed)
+        self.assertIn(".exhentai.org\tTRUE\t/\tFALSE\t1893456000\tipb_member_id\t12345", text)
+        self.assertIn(".exhentai.org\tTRUE\t/\tFALSE\t1893456000\tipb_pass_hash\tabcdef", text)
+        self.assertNotIn("\tyay\tstale", text)
+
     def test_site_message_text_is_not_mojibake(self):
         from app_state_mixin import AppStateMixin
 
@@ -72,11 +197,115 @@ class FilenameSmokeTests(unittest.TestCase):
 
         self.assertEqual(apply_date_format("1779846570445376", 2), "1779846570445376")
 
+    def test_sadpanda_filename_template_uses_original_title_and_page_id(self):
+        from gallery_setup import filename_template, site_flags
+
+        config = {"general": {"filename_format": 3, "date_format": 0, "sadpanda_disable_date": True}}
+        flags = site_flags("https://exhentai.org/g/4004682/bca333a27b/")
+        self.assertEqual(
+            filename_template(config, flags),
+            "{title_jpn|title} - {gid}-{num}.{extension}",
+        )
+
     def test_filename_title_duplicate_detection(self):
         from filename_rules import filename_duplicates_title
 
         self.assertTrue(filename_duplicates_title("Watching the Most Disliked Videos - JonTron.mp4", "Watching the Most Disliked Videos - JonTron"))
         self.assertFalse(filename_duplicates_title("frchvv.mp4", "Watching the Most Disliked Videos - JonTron"))
+
+    def test_native_instagram_filename_uses_social_format(self):
+        from youtube_pipeline import _standard_filename_core
+
+        info = {
+            "id": "DYjtTPZPe0w",
+            "title": "Video by mrdonkers",
+            "uploader": "Video by mrdonkers",
+            "uploader_id": "mrdonkers",
+            "description": "eat your vegetables",
+            "extractor_key": "Instagram",
+        }
+        self.assertEqual(
+            _standard_filename_core(
+                info,
+                "https://www.instagram.com/reel/DYjtTPZPe0w/",
+                "Instagram",
+                "DYjtTPZPe0w",
+                "Video by mrdonkers",
+                {"filename_format": 3, "instagram_social_filename": True},
+            ),
+            "mrdonkers - @mrdonkers - eat your vegetables",
+        )
+
+    def test_native_instagram_filename_prefers_real_handle_over_numeric_id(self):
+        from youtube_pipeline import _standard_filename_core
+
+        info = {
+            "id": "DZ-tkOPPjRd",
+            "title": "Video by livefastmovementoutdoors",
+            "uploader": "Zachariah Ploeger",
+            "uploader_id": "53528142625",
+            "uploader_url": "https://www.instagram.com/livefastmovementoutdoors/",
+            "description": "Ever wonder what an earth",
+            "extractor_key": "Instagram",
+        }
+        self.assertEqual(
+            _standard_filename_core(
+                info,
+                "https://www.instagram.com/reels/DZ-tkOPPjRd/",
+                "Instagram",
+                "DZ-tkOPPjRd",
+                "Video by livefastmovementoutdoors",
+                {"filename_format": 3, "instagram_social_filename": True, "filename_character_limit": 100},
+            ),
+            "Zachariah Ploeger - @livefastmovementoutdoors - Ever wonder what an earth",
+        )
+
+    def test_native_instagram_filename_uses_dropdown_when_social_disabled(self):
+        from youtube_pipeline import _standard_filename_core
+
+        info = {
+            "id": "DYjtTPZPe0w",
+            "title": "Video by mrdonkers",
+            "uploader": "Video by mrdonkers",
+            "uploader_id": "mrdonkers",
+            "description": "eat your vegetables",
+            "extractor_key": "Instagram",
+        }
+        self.assertEqual(
+            _standard_filename_core(
+                info,
+                "https://www.kkinstagram.com/reel/DYjtTPZPe0w/",
+                "Instagram",
+                "DYjtTPZPe0w",
+                "Video by mrdonkers",
+                {"filename_format": 0, "instagram_social_filename": False},
+            ),
+            "%(id)s",
+        )
+
+
+class FourchanArchiveSmokeTests(unittest.TestCase):
+    def test_archive_cdn_identifier_uses_media_url_stem(self):
+        from downloaders.fourchan_archive import _output_name
+
+        class Worker:
+            config = {
+                "general": {
+                    "utc_filenames_only": False,
+                    "4chan_utc_filenames": True,
+                    "4chan_only_filename": False,
+                    "4chan_print_date": False,
+                }
+            }
+
+        self.assertEqual(
+            _output_name(
+                Worker(),
+                "original filename.png",
+                "https://desu-usergeneratedcontent.xyz/co/image/1780869355546.png",
+            ),
+            "1780869355546.png",
+        )
 
 
 class DuplicateSmokeTests(unittest.TestCase):
@@ -95,6 +324,30 @@ class DuplicateSmokeTests(unittest.TestCase):
             self.assertTrue(files_match_md5(first, second))
             self.assertFalse(files_match_md5(first, third))
             self.assertEqual(find_existing_duplicate_by_md5(second, exclude={second}), first)
+
+
+class DependencySlotSmokeTests(unittest.TestCase):
+    def test_rejects_stale_compiled_extension_for_other_python_version(self):
+        from utils import _compiled_extensions_are_compatible
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            package = directory / "PIL"
+            package.mkdir()
+            (package / "_imaging.cp310-win_amd64.pyd").write_bytes(b"stale")
+            self.assertFalse(_compiled_extensions_are_compatible(directory))
+
+    def test_accepts_current_python_compiled_extension_suffix(self):
+        import importlib.machinery
+        from utils import _compiled_extensions_are_compatible
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            package = directory / "PIL"
+            package.mkdir()
+            suffix = importlib.machinery.EXTENSION_SUFFIXES[0]
+            (package / ("_imaging" + suffix)).write_bytes(b"current")
+            self.assertTrue(_compiled_extensions_are_compatible(directory))
 
 
 class SponsorBlockSmokeTests(unittest.TestCase):
@@ -141,6 +394,13 @@ class LogFormattingSmokeTests(unittest.TestCase):
         html = self._format("Download (0) file not found.")
         self.assertIn(f'color="{log_color("error")}">not found', html)
         self.assertNotIn(f'color="{log_color("success")}">found', html)
+
+    def test_not_installed_is_error_not_success(self):
+        from color_theme import log_color
+
+        html = self._format("Download (0) PIL (Pillow) is not installed.")
+        self.assertIn(f'color="{log_color("error")}">not installed', html)
+        self.assertNotIn(f'color="{log_color("success")}">installed', html)
 
     def test_local_path_link_stops_before_already_downloaded_text(self):
         html = self._format(r"C:\Temp\video.mp4 has already been downloaded")

@@ -17,7 +17,7 @@ from color_theme import (
 )
 from sponsorblock import CATEGORY_DEFS as SPONSORBLOCK_CATEGORY_DEFS
 from ui.logging_widgets import CenterDelegate, HtmlFormatter, LogStringHandler, LogTextBrowser, SessionTextLogHandler
-from ui.option_widgets import CollapsibleSection, HexColorControl, NoWheelComboBox, SelectAllDoubleSpinBox
+from ui.option_widgets import CollapsibleSection, HexColorControl, NoWheelComboBox, SelectAllDoubleSpinBox, SelectAllSpinBox
 from utils import ItemRoles, TreeColumn, saved_file_identity
 
 
@@ -274,6 +274,10 @@ def build_main_window_ui(self) -> None:
     self.install_cursor_tooltip(self.lbl_font_size, "Log can be adjusted with Ctrl+Scroll Wheel.")
     self.dd_font_size = NoWheelComboBox()
     self.dd_font_size.addItems(["Regular", "Large", "X-Large", "I CAN'T SEE DAMN IT"])
+    self.lbl_filesize_format = QtWidgets.QLabel("Filesize format")
+    self.dd_filesize_format = NoWheelComboBox()
+    self.dd_filesize_format.addItem("MiB/KiB", "binary")
+    self.dd_filesize_format.addItem("MB/KB", "decimal")
     self.lbl_default_sleep = QtWidgets.QLabel("Default sleep timer")
     self.sb_default_sleep = SelectAllDoubleSpinBox()
     self.sb_default_sleep.setRange(0.0, 3600.0)
@@ -284,6 +288,35 @@ def build_main_window_ui(self) -> None:
     self.lbl_default_sleep_units = QtWidgets.QLabel("second(s)")
     self.cb_utc_filename = QtWidgets.QCheckBox("Global UTC filenames")
     self.install_cursor_tooltip(self.cb_utc_filename, "Overrides all other filename settings.")
+    self.cb_instagram_social_filename = QtWidgets.QCheckBox("Instagram: name - @handle - content - date (if enabled)")
+    self.install_cursor_tooltip(
+        self.cb_instagram_social_filename,
+        "If disabled, will use the filename format from the dropdown below.",
+    )
+    self.cb_twitter_social_filename = QtWidgets.QCheckBox("Twitter/X: name - @handle - content - date (if enabled)")
+    self.install_cursor_tooltip(
+        self.cb_twitter_social_filename,
+        "If disabled, will use the filename format from the dropdown below.",
+    )
+    self.cb_sadpanda_disable_date = QtWidgets.QCheckBox("SadPanda: Disable date")
+    self.install_cursor_tooltip(
+        self.cb_sadpanda_disable_date,
+        "Downloads continuing past midnight will no longer break file order.",
+    )
+    self.lbl_filename_character_limit = QtWidgets.QLabel("Character limit")
+    self.sb_filename_character_limit = SelectAllSpinBox()
+    self.sb_filename_character_limit.setRange(0, 999)
+    self.sb_filename_character_limit.setSingleStep(5)
+    self.sb_filename_character_limit.setAccelerated(True)
+    self.sb_filename_character_limit.setFixedWidth(85)
+    self.install_cursor_tooltip(
+        self.lbl_filename_character_limit,
+        "Value between 25 and 180 due to File Explorer constraints.",
+    )
+    self.install_cursor_tooltip(
+        self.sb_filename_character_limit,
+        "Value between 25 and 180 due to File Explorer constraints.",
+    )
     self.cb_4chan_filename = QtWidgets.QCheckBox("Only use uploader's original filename")
     self.install_cursor_tooltip(
         self.cb_4chan_filename,
@@ -479,6 +512,7 @@ def build_main_window_ui(self) -> None:
         option_row(self.cb_ontop),
         option_row(self.cb_run_on_startup),
         two_item_row(self.lbl_font_size, self.dd_font_size),
+        two_item_row(self.lbl_filesize_format, self.dd_filesize_format),
         default_sleep_row(),
         option_row(self.cb_pull_cookies),
         cookie_layout,
@@ -487,6 +521,10 @@ def build_main_window_ui(self) -> None:
     ])
     add_section("Filenames", [
         option_row(self.cb_utc_filename),
+        option_row(self.cb_instagram_social_filename),
+        option_row(self.cb_twitter_social_filename),
+        option_row(self.cb_sadpanda_disable_date),
+        two_item_row(self.lbl_filename_character_limit, self.sb_filename_character_limit),
         self.lbl_filename,
         self.dd_filename,
         self.dd_date,

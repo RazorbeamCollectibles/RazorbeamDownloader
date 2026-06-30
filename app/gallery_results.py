@@ -18,6 +18,8 @@ class GalleryMetadata:
     is_catbox: bool = False
     catbox_filename: str | None = None
     is_booru: bool = False
+    is_ehentai: bool = False
+    filesize_format: str = "binary"
 
 
 def display_title(metadata: GalleryMetadata) -> str:
@@ -30,11 +32,11 @@ def final_updates(metadata: GalleryMetadata, files: list[Path], total_expected: 
     updates = [
         (TreeColumn.TITLE, display_title(metadata)),
         (TreeColumn.PROGRESS, "100%"),
-        (TreeColumn.SIZE, format_file_size(total_size)),
+        (TreeColumn.SIZE, format_file_size(total_size, metadata.filesize_format)),
     ]
     if total_expected and total_expected > 1:
         updates.append((TreeColumn.BATCH, f"{min(count, total_expected)}/{total_expected}"))
-    elif metadata.is_booru:
+    elif metadata.is_booru or metadata.is_ehentai:
         updates.append((TreeColumn.BATCH, f"{count}/?"))
     elif count > 1:
         updates.append((TreeColumn.BATCH, f"{count}/{count}"))

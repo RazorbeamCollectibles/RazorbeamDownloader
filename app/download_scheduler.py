@@ -6,6 +6,7 @@ from urllib.parse import urlparse
 
 from booru import is_booru_url
 from fourchan import is_archive_url as is_4chan_archive_url
+from url_rules import is_ehentai_url, normalize_mirror_url
 
 
 @dataclass(frozen=True)
@@ -21,6 +22,7 @@ FAMILY_LIMITS = {
     "4chan": 2,
     "twitter": 2,
     "imgur": 2,
+    "gallery": 2,
     "generic": 4,
 }
 
@@ -31,11 +33,13 @@ LANE_LIMITS = {
     "4chan": 1,
     "twitter": 1,
     "imgur": 1,
+    "gallery": 1,
     "generic": 2,
 }
 
 
 def download_lane(link: str) -> DownloadLane:
+    link = normalize_mirror_url(link)
     try:
         parsed = urlparse(link or "")
         host = parsed.netloc.lower().lstrip("www.")
@@ -51,6 +55,8 @@ def download_lane(link: str) -> DownloadLane:
         return DownloadLane("instagram", "instagram")
     if is_booru_url(link):
         return DownloadLane("booru", f"booru:{host}")
+    if is_ehentai_url(link):
+        return DownloadLane("gallery", f"gallery:{host}")
     if host.endswith("4chan.org") or host.endswith("4cdn.org") or is_4chan_archive_url(link):
         board = ""
         parts = [part for part in path.split("/") if part]

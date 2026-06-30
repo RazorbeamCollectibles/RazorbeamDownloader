@@ -29,7 +29,7 @@ _claim_single_instance()
 
 def _bootstrap_downloaded_python_dependencies():
     local_appdata = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
-    dependencies = local_appdata / "RazorbeamDownloader" / "dependencies"
+    dependencies = local_appdata / "RazorbeamCollectibles" / "RazorbeamDownloader" / "dependencies"
     python_root = dependencies / "python"
     required = (
         Path("yt_dlp") / "__init__.py",
@@ -65,7 +65,28 @@ def _bootstrap_downloaded_python_dependencies():
     os.environ["PATH"] = str(dependencies) + os.pathsep + os.environ.get("PATH", "")
 
 
+def _bootstrap_source_runtime_dependencies():
+    if getattr(sys, "frozen", False):
+        return
+    local_appdata = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+    runtime_site = (
+        local_appdata
+        / "RazorbeamCollectibles"
+        / "RazorbeamDownloader"
+        / "dependencies"
+        / "runtime"
+        / f"py{sys.version_info.major}{sys.version_info.minor}"
+    )
+    if not runtime_site.is_dir():
+        return
+    runtime_site_text = str(runtime_site)
+    if runtime_site_text in sys.path:
+        sys.path.remove(runtime_site_text)
+    sys.path.insert(0, runtime_site_text)
+
+
 _bootstrap_downloaded_python_dependencies()
+_bootstrap_source_runtime_dependencies()
 
 from PySide6 import QtCore, QtGui, QtWidgets
 from color_theme import apply_application_theme

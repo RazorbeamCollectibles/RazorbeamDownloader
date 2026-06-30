@@ -12,7 +12,7 @@ set "LAUNCH_LOG=%DESKTOP%\Razorbeam Downloader launch failure.txt"
 
 echo Razorbeam Downloader launcher
 echo Working directory: %CD%
-echo AppData dependency directory: %LOCALAPPDATA%\RazorbeamDownloader\dependencies
+echo AppData dependency directory: %LOCALAPPDATA%\RazorbeamCollectibles\RazorbeamDownloader\dependencies
 echo.
 
 where python >nul 2>nul
@@ -92,6 +92,12 @@ goto :failed
 echo Selected Python command: %PYTHON%
 echo Selected windowed Python command: %PYTHONW%
 
+for /f "usebackq delims=" %%I in (`%PYTHON% "scripts\runtime_stamp.py" path`) do set "RBD_RUNTIME_SITE=%%I"
+if defined RBD_RUNTIME_SITE (
+    echo Runtime package directory: %RBD_RUNTIME_SITE%
+    set "PYTHONPATH=%RBD_RUNTIME_SITE%;%PYTHONPATH%"
+)
+
 %PYTHON% "scripts\runtime_stamp.py" check >nul 2>nul
 if not errorlevel 1 goto :launch
 
@@ -102,21 +108,11 @@ if errorlevel 1 (
 )
 echo.
 
-%PYTHON% -m pip --version
-if errorlevel 1 (
-    echo pip missing; attempting ensurepip...
-    %PYTHON% -m ensurepip --upgrade
-    if errorlevel 1 (
-        call :write_failure ENSUREPIP_FAILED "pip is missing and ensurepip failed."
-        goto :failed
-    )
-)
-
 echo Checking source-runtime packages...
 %PYTHON% -c "import PySide6, requests, tomlkit, qtawesome, platformdirs; print('Runtime packages: already installed')"
 if not errorlevel 1 goto :launch
 
-echo Installing Razorbeam Downloader runtime packages for this user...
+echo Installing Razorbeam Downloader runtime packages with uv...
 %PYTHON% "scripts\install_runtime.py"
 if errorlevel 1 (
     call :write_failure RUNTIME_INSTALL_FAILED "Runtime package installation failed."
@@ -131,7 +127,7 @@ if errorlevel 1 (
 %PYTHON% "scripts\runtime_stamp.py" write
 
 echo Razorbeam Downloader will install downloaded dependencies to:
-echo %LOCALAPPDATA%\RazorbeamDownloader\dependencies
+echo %LOCALAPPDATA%\RazorbeamCollectibles\RazorbeamDownloader\dependencies
 echo.
 echo Install complete! You may now close this window.
 
@@ -154,7 +150,7 @@ set "FAIL_MESSAGE=%~2"
     echo Message: %FAIL_MESSAGE%
     echo Time: %DATE% %TIME%
     echo Working directory: %CD%
-    echo AppData dependency directory: %LOCALAPPDATA%\RazorbeamDownloader\dependencies
+    echo AppData dependency directory: %LOCALAPPDATA%\RazorbeamCollectibles\RazorbeamDownloader\dependencies
     echo Selected Python command: %PYTHON%
     echo Selected windowed Python command: %PYTHONW%
     echo.
@@ -176,8 +172,9 @@ set "FAIL_MESSAGE=%~2"
     echo Python details:
     if defined PYTHON %PYTHON% -c "import sys, site; print('executable=', sys.executable); print('version=', sys.version.replace(chr(10), ' ')); print('user_site=', site.getusersitepackages())" 2^>^&1
     echo.
-    echo pip details:
-    if defined PYTHON %PYTHON% -m pip --version 2^>^&1
+    echo uv details:
+    if exist "%LOCALAPPDATA%\RazorbeamCollectibles\RazorbeamDownloader\dependencies\uv.exe" "%LOCALAPPDATA%\RazorbeamCollectibles\RazorbeamDownloader\dependencies\uv.exe" --version 2^>^&1
+    echo Runtime package directory: %RBD_RUNTIME_SITE%
 ) > "%LAUNCH_LOG%"
 echo.
 echo Launch failed. Error code: %FAIL_CODE%

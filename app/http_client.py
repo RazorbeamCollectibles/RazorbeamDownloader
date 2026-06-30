@@ -1,5 +1,8 @@
 import logging
 
+from exhentai_passport import sync_exhentai_passport_cookie_file
+from url_rules import is_ehentai_url
+
 logger = logging.getLogger(__name__)
 
 CHROME_USER_AGENT = (
@@ -55,7 +58,7 @@ def browser_cookie_header(config: dict, url: str, *, worker_id: int | None = Non
     if cookie_browser == "None":
         return None, None
     try:
-        cookie_jar = _stored_cookie_file_jar(cookie_browser)
+        cookie_jar = _stored_cookie_file_jar(cookie_browser, url)
         if cookie_jar is not None:
             cookie_header = _cookie_header_from_jar(cookie_jar, url)
             return cookie_header or None, cookie_jar
@@ -86,7 +89,7 @@ def _browser_cookie_jar(cookie_browser: str):
     return _COOKIE_JAR_CACHE[cookie_browser]
 
 
-def _stored_cookie_file_jar(cookie_browser: str):
+def _stored_cookie_file_jar(cookie_browser: str, url: str):
     try:
         from http.cookiejar import MozillaCookieJar
         from runtime_support import stored_cookie_file
@@ -94,6 +97,10 @@ def _stored_cookie_file_jar(cookie_browser: str):
         cookie_file = stored_cookie_file(cookie_browser)
         if not cookie_file:
             return None
+        if is_ehentai_url(url):
+            passport_result = sync_exhentai_passport_cookie_file(cookie_file)
+            if passport_result.changed:
+                logger.info(passport_result.message)
         stat = cookie_file.stat()
         cache_key = (str(cookie_file), stat.st_mtime_ns, stat.st_size)
         if cache_key not in _COOKIE_FILE_JAR_CACHE:

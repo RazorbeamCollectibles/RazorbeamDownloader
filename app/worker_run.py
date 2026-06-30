@@ -15,7 +15,7 @@ from output_leases import CATBOX_TRANSFERS, catbox_url_from_info, catbox_url_key
 from runtime_support import stored_cookie_file
 from tool_paths import installed_or_system_tool
 from url_rules import SEGMENTED_SITE_MARKER
-from url_rules import is_auth_gated_profile_host_url, is_encoded_hls_url, is_extractor_managed_url, is_priority_hls_host_url
+from url_rules import is_auth_gated_profile_host_url, is_ehentai_url, is_encoded_hls_url, is_extractor_managed_url, is_priority_hls_host_url
 from url_rules import is_segmented_proxy_url, is_special_video_host_url, is_twitter_url, is_vidara_url, is_youtube_collection_url
 from url_rules import needs_browser_impersonation, needs_chrome_headers
 from utils import ItemRoles, TreeColumn
@@ -127,6 +127,7 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
         or is_catbox
         or is_twitter_url(self.link)
         or is_booru_url(self.link)
+        or is_ehentai_url(self.link)
         or ("boards.4chan.org" in link_lower and "/thread/" in link_lower)
         or is_4chan_archive_url(self.link)
     ):
@@ -152,6 +153,11 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
             elif is_instagram:
                 logger.info(f"Download ({self.id}) gallery-dl Instagram output was not usable; trying native fallback.")
                 self.signals.progress.emit(self.item, [(TreeColumn.STATUS, "\u23f3")])
+            elif is_ehentai_url(self.link):
+                logger.info(f"Download ({self.id}) gallery-dl gallery output was not usable.")
+                self.signals.progress.emit(self.item, [(TreeColumn.STATUS, "\u274c")])
+                self.emit_finished()
+                return
             else:
                 logger.info(f"Download ({self.id}) gallery-dl output was not usable.")
                 self.signals.progress.emit(self.item, [(TreeColumn.STATUS, "❌")])
@@ -166,6 +172,14 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
         elif is_instagram:
             logger.info(f"Download ({self.id}) gallery-dl Instagram extractor failed; trying native fallback.")
             self.signals.progress.emit(self.item, [(TreeColumn.STATUS, "\u23f3")])
+        elif is_ehentai_url(self.link):
+            if self._cookie_auth_required and self._request_cookie_import("E-Hentai/ExHentai"):
+                self.emit_finished()
+                return
+            logger.info(f"Download ({self.id}) gallery-dl gallery extractor failed; skipping generic fallbacks.")
+            self.signals.progress.emit(self.item, [(TreeColumn.STATUS, "\u274c")])
+            self.emit_finished()
+            return
         elif is_twitter_url(self.link):
             if self._gallery_finalize_blocked:
                 self.signals.progress.emit(self.item, [
@@ -420,9 +434,17 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
 
         def execute_native_download(options):
             self._had_error = False
+            self._file_exists_path = None
             with yt_dlp.YoutubeDL(options) as ydl:
                 install_prepare_filename_hook(ydl, self.link, self.config, basic_utc_filename())
-                run_ytdlp_download(self, ydl, [self.link])
+                try:
+                    run_ytdlp_download(self, ydl, [self.link])
+                except Exception:
+                    if self._file_exists_path:
+                        raise FileExistsError(self._file_exists_path)
+                    raise
+            if self._file_exists_path:
+                raise FileExistsError(self._file_exists_path)
             if self._had_error:
                 raise yt_dlp.utils.DownloadError("Native extractor reported errors.")
 
@@ -430,6 +452,8 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
             execute_native_download(live_browser_ydl_opts if prefer_authenticated_youtube else ydl_opts)
         except yt_dlp.utils.DownloadCancelled:
             raise
+        except FileExistsError:
+            success = False
         except Exception:
             if self._stop:
                 raise
@@ -443,6 +467,8 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
                     self._had_error = False
                     execute_native_download(live_browser_ydl_opts)
                 except yt_dlp.utils.DownloadCancelled:
+                    raise
+                except FileExistsError:
                     raise
                 except Exception:
                     if self._stop:
@@ -462,6 +488,8 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
                     execute_native_download(without_web_safari(retry_options))
                 except yt_dlp.utils.DownloadCancelled:
                     raise
+                except FileExistsError:
+                    raise
                 except Exception:
                     if self._stop:
                         raise
@@ -476,6 +504,15 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
         else:
             self._had_error = False
 
+    except FileExistsError as e:
+        if not self._file_exists_logged:
+            logger.info(f"Download ({self.id}) File already exists @ {e}")
+            self._file_exists_logged = True
+        self.signals.progress.emit(self.item, [
+            (TreeColumn.STATUS, "\u26a0\ufe0f"),
+            (ItemRoles.HaltedProgressRole, True),
+        ])
+        success = False
     except yt_dlp.utils.DownloadCancelled:
         logger.info(f"Download ({self.id}) stopped.")
         stopped_logged = True
@@ -507,6 +544,10 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
 
     if self._catbox_duplicate:
         self.emit_finished()
+        return
+
+    if self._file_exists_path:
+        self.signals.finished.emit(self.id)
         return
 
     used_fallback = False
@@ -601,6 +642,20 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
                     self._had_error = False
                 else:
                     logger.info(f"Download ({self.id}) gallery-dl extractor method failed.")
+            if not success:
+                logger.info(f"Download ({self.id}) Checking for DPlayer/ArtPlayer source fallback.")
+                modern_player_ok = self._download_dplayer_artplayer_sources(silent_if_unavailable=True)
+                if abort_after_certificate_failure():
+                    self.emit_finished()
+                    return
+                if modern_player_ok:
+                    logger.info(f"Download ({self.id}) Fallback result: DPlayer/ArtPlayer source extraction succeeded.")
+                    log_saved_after_fallback()
+                    used_fallback = True
+                    success = True
+                    self._had_error = False
+                else:
+                    logger.info(f"Download ({self.id}) DPlayer/ArtPlayer source method failed.")
             if success:
                 pass
             else:

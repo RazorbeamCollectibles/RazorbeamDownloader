@@ -11,12 +11,24 @@ def runtime_key(root: Path) -> str:
     payload = requirements.read_bytes() if requirements.is_file() else b""
     digest = hashlib.sha256(payload).hexdigest()
     version = f"{sys.version_info.major}.{sys.version_info.minor}"
-    return f"python={version}\nrequirements={digest}\n"
+    return f"python={version}\ninstaller=uv\nrequirements={digest}\n"
 
 
 def stamp_path() -> Path:
     local_appdata = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
-    return local_appdata / "RazorbeamDownloader" / "runtime-installed.stamp"
+    return local_appdata / "RazorbeamCollectibles" / "RazorbeamDownloader" / "runtime-installed.stamp"
+
+
+def runtime_site_path() -> Path:
+    local_appdata = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+    return (
+        local_appdata
+        / "RazorbeamCollectibles"
+        / "RazorbeamDownloader"
+        / "dependencies"
+        / "runtime"
+        / f"py{sys.version_info.major}{sys.version_info.minor}"
+    )
 
 
 def main(argv: list[str]) -> int:
@@ -33,7 +45,10 @@ def main(argv: list[str]) -> int:
             return 0 if stamp.read_text(encoding="utf-8") == expected else 1
         except OSError:
             return 1
-    print("Usage: runtime_stamp.py [check|write]", file=sys.stderr)
+    if command == "path":
+        print(runtime_site_path())
+        return 0
+    print("Usage: runtime_stamp.py [check|write|path]", file=sys.stderr)
     return 2
 
 

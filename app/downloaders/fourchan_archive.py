@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import html
-import time
 from pathlib import Path
 from urllib.parse import urlparse
 
+from cancellation_runtime import sleep_interruptibly
 from downloaders.filename import get_unique_path, sanitize_filename_core
 from filename_rules import apply_date_format, basic_utc_filename
 from fourchan import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, archive_failover_url, archive_thread_parts
@@ -40,18 +40,42 @@ def _archive_media(payload: dict, media_mode: str) -> list[tuple[str, str]]:
     return media_items
 
 
-def _output_name(worker, filename: str) -> str:
+def _media_url_stem(media_url: str) -> str:
+    try:
+        return Path(urlparse(media_url).path).stem
+    except Exception:
+        return ""
+
+
+def _output_name(worker, filename: str, media_url: str) -> str:
     path = Path(filename)
-    suffix = path.suffix or ".jpg"
+    media_path = Path(urlparse(media_url).path)
+    suffix = media_path.suffix or path.suffix or ".jpg"
     stem = sanitize_filename_core(path.stem, fallback="archive-media")
     general = worker.config["general"]
     if general.get("utc_filenames_only", False):
         stem = basic_utc_filename()
     elif general.get("4chan_utc_filenames", False) and not general.get("4chan_only_filename", False):
-        stem = str(int(time.time() * 1_000_000))
-    elif general.get("4chan_print_date", False):
+        stem = sanitize_filename_core(_media_url_stem(media_url), fallback=stem)
+    if general.get("4chan_print_date", False) and not general.get("utc_filenames_only", False):
         stem = apply_date_format(stem, general.get("date_format", 0))
     return f"{stem}{suffix}"
+
+
+def _is_429_error(exc: Exception) -> bool:
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    if status == 429:
+        return True
+    return "429" in repr(exc)
+
+
+def _retry_after_429(worker, logger) -> None:
+    worker.set_sleep_seconds(float(worker.sleep_seconds) + 0.5)
+    logger.info(
+        f"Download ({worker.id}) Too many requests. Increasing sleep timer by 500ms and retrying in 10 seconds..."
+    )
+    sleep_interruptibly(worker, 10)
 
 
 def download_archive_thread(worker, logger) -> bool:
@@ -96,15 +120,23 @@ def download_archive_thread(worker, logger) -> bool:
                 return False
             if index > 1:
                 worker._sleep_between_downloads()
-            out_path = get_unique_path(output_dir, _output_name(worker, filename))
-            media_response = requests.get(
-                media_url,
-                headers=chrome_media_headers(extraction_link),
-                impersonate="chrome",
-                stream=True,
-                timeout=45,
-            )
-            media_response.raise_for_status()
+            out_path = get_unique_path(output_dir, _output_name(worker, filename, media_url))
+            while True:
+                try:
+                    media_response = requests.get(
+                        media_url,
+                        headers=chrome_media_headers(extraction_link),
+                        impersonate="chrome",
+                        stream=True,
+                        timeout=45,
+                    )
+                    media_response.raise_for_status()
+                    break
+                except Exception as exc:
+                    if _is_429_error(exc) and not worker._stop:
+                        _retry_after_429(worker, logger)
+                        continue
+                    raise
             with open(out_path, "wb") as output:
                 for chunk in media_response.iter_content(chunk_size=1024 * 256):
                     if worker._stop:

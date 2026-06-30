@@ -4,7 +4,7 @@ import re
 from urllib.parse import urlparse, urlunparse
 
 from direct_media import youtube_video_id
-from downloaders.filename import original_filename_core, strip_emojis
+from downloaders.filename import original_filename_core, sanitize_filename_core, strip_emojis
 from filename_rules import filename_duplicates_title
 from sponsorblock import categories_from_config as sponsorblock_categories_from_config
 from sponsorblock import segment_count as sponsorblock_segment_count
@@ -209,15 +209,20 @@ def _apply_optional_4chan_date(core: str, general: dict, chan_print_date: bool) 
 
 def _standard_filename_core(info_dict: dict, link: str, extractor: str, vid_id: str, title: str, general: dict) -> str:
     extractor_lower = extractor.lower()
-    if extractor_lower in ("twitter", "x", "twitterbroadcast", "twittercard"):
-        handle = (
-            info_dict.get("uploader_id", "")
-            or info_dict.get("uploader_url", "").rstrip("/").split("/")[-1]
-            or link.rstrip("/").split("/")[-3]
-        )
-        handle = strip_emojis(handle).lstrip("@")
-        return f"{handle} - {vid_id}" if handle else vid_id
+    link_lower = (link or "").lower()
+    if extractor_lower in ("twitter", "x", "twitterbroadcast", "twittercard") or "x.com/" in link_lower or "twitter.com/" in link_lower:
+        if general.get("twitter_social_filename", False):
+            return _twitter_filename_core(info_dict, link, vid_id, title, general)
+        return _dropdown_filename_core(vid_id, title, general)
+    if "instagram" in extractor_lower or "instagram.com" in link_lower:
+        if general.get("instagram_social_filename", False):
+            return _instagram_filename_core(info_dict, link, vid_id, title, general)
+        return _dropdown_filename_core(vid_id, title, general)
 
+    return _dropdown_filename_core(vid_id, title, general)
+
+
+def _dropdown_filename_core(vid_id: str, title: str, general: dict) -> str:
     if vid_id == title or vid_id in title or title in vid_id or filename_duplicates_title(vid_id, title):
         clean_title = re.sub(r"\s*\(\d+\)\s*$", "", title).strip()
         return re.sub(r'[\\/*?:"<>|]', "", clean_title).strip() if clean_title else "%(title)s"
@@ -231,6 +236,102 @@ def _standard_filename_core(info_dict: dict, link: str, extractor: str, vid_id: 
     }.get(fn_format, "%(id)s")
 
 
+def _filename_character_limit(general: dict) -> int:
+    try:
+        limit = int(general.get("filename_character_limit", 100))
+    except (TypeError, ValueError):
+        limit = 100
+    return max(25, min(180, limit))
+
+
+def _social_content_filename(value: str, limit: int, fallback: str) -> str:
+    text = sanitize_filename_core(strip_emojis(str(value or "")).strip(), fallback=fallback)
+    if len(text) <= limit:
+        return text
+    return text[: max(1, limit - 3)].rstrip(" .") + "..."
+
+
+def _social_handle_from_url(value: str) -> str:
+    try:
+        parsed = urlparse(str(value or ""))
+        parts = [part for part in parsed.path.split("/") if part]
+        if parts and parts[0].lower() not in {"p", "reel", "reels", "tv", "stories", "status", "i"}:
+            return parts[0]
+    except Exception:
+        pass
+    return ""
+
+
+def _clean_social_handle(value: str) -> str:
+    text = strip_emojis(str(value or "")).strip().lstrip("@").rstrip("/")
+    if "/" in text:
+        text = text.rstrip("/").split("/")[-1]
+    if not text or text.isdigit() or text.lower() in {"p", "reel", "reels", "tv", "stories", "status", "i"}:
+        return ""
+    return sanitize_filename_core(text, fallback="")
+
+
+def _twitter_filename_core(info_dict: dict, link: str, vid_id: str, title: str, general: dict) -> str:
+    limit = _filename_character_limit(general)
+    handle = (
+        _social_handle_from_url(info_dict.get("uploader_url", ""))
+        or _social_handle_from_url(info_dict.get("channel_url", ""))
+        or _twitter_handle_from_link(link)
+        or _clean_social_handle(info_dict.get("uploader_id"))
+        or _clean_social_handle(info_dict.get("channel_id"))
+        or _clean_social_handle(info_dict.get("creator"))
+    )
+    handle = _clean_social_handle(handle)
+    display_name = (
+        info_dict.get("uploader")
+        or info_dict.get("channel")
+        or info_dict.get("creator")
+        or handle
+        or "Twitter"
+    )
+    display_name = sanitize_filename_core(strip_emojis(str(display_name)), fallback=handle or "Twitter")
+    content = info_dict.get("description") or info_dict.get("alt_title") or title or vid_id
+    content = _social_content_filename(content, limit, vid_id or "twitter")
+    return f"{display_name} - @{handle} - {content}" if handle else f"{display_name} - {content}"
+
+
+def _twitter_handle_from_link(link: str) -> str:
+    try:
+        parts = [part for part in urlparse(link).path.split("/") if part]
+        if len(parts) >= 3 and parts[1] == "status":
+            return parts[0]
+    except Exception:
+        pass
+    return ""
+
+
+def _instagram_filename_core(info_dict: dict, link: str, vid_id: str, title: str, general: dict) -> str:
+    limit = _filename_character_limit(general)
+    handle = (
+        _social_handle_from_url(info_dict.get("uploader_url", ""))
+        or _social_handle_from_url(info_dict.get("channel_url", ""))
+        or _clean_social_handle(info_dict.get("username"))
+        or _clean_social_handle(info_dict.get("uploader_id"))
+        or _clean_social_handle(info_dict.get("channel_id"))
+        or _clean_social_handle(info_dict.get("creator"))
+    )
+    display_name = (
+        info_dict.get("uploader")
+        or info_dict.get("channel")
+        or info_dict.get("creator")
+        or handle
+        or "Instagram"
+    )
+    display_name = sanitize_filename_core(strip_emojis(str(display_name)), fallback=handle or "Instagram")
+    if display_name.lower().startswith("video by "):
+        display_name = sanitize_filename_core(display_name[9:], fallback=handle or "Instagram")
+    content = info_dict.get("description") or info_dict.get("alt_title") or title or vid_id
+    if isinstance(content, str) and content.lower().startswith("video by "):
+        content = vid_id
+    content = _social_content_filename(content, limit, vid_id or "instagram")
+    return f"{display_name} - @{handle} - {content}" if handle else f"{display_name} - {content}"
+
+
 def _date_for_filename(info_dict: dict, link: str, extractor: str, general: dict, is_4chan: bool, chan_print_date: bool) -> str | None:
     date_format = general.get("date_format", 0)
     if date_format == 2:
@@ -238,8 +339,6 @@ def _date_for_filename(info_dict: dict, link: str, extractor: str, general: dict
     if is_4chan and not chan_print_date:
         return None
     extractor_lower = extractor.lower()
-    if extractor_lower in ("twitter", "x", "twitterbroadcast", "twittercard"):
-        return None
     is_youtube = "youtube" in extractor_lower or "youtu.be" in link.lower()
     if general.get("use_today_date", True) and is_youtube:
         return datetime.date.today().strftime("%Y-%m-%d")

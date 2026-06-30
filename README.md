@@ -11,6 +11,12 @@ yt-dlp, ffmpeg, and site-specific fallback logic behind one interface.
 - All-in-one .exe for lazy people
 - It just werks™ xdd
 
+# Quick Start Guide
+Pick any option, they all do the same thing:
+- (easiest) Just click [here](https://github.com/RazorbeamCollectibles/RazorbeamDownloader/releases/download/v1.3.0/RazorbeamDownloader.exe)
+- Go to [Releases](https://github.com/RazorbeamCollectibles/RazorbeamDownloader/releases), scroll to the bottom, and download any of the .zip files, unzip, and click "LaunchRazorbeamDownloader.bat"
+- Click Code, Download ZIP, unzip, and click "LaunchRazorbeamDownloader.bat"
+
 ## Interface
 
 ### Downloads
@@ -45,7 +51,7 @@ LaunchRazorbeamDownloader.bat
 Downloaded dependencies are installed under:
 
 ```text
-%LOCALAPPDATA%\RazorbeamDownloader\dependencies
+%LOCALAPPDATA%\RazorbeamCollectibles\RazorbeamDownloader\dependencies
 ```
 
 Source-runtime packages are installed with:
@@ -54,7 +60,7 @@ Source-runtime packages are installed with:
 python scripts\install_runtime.py
 ```
 
-The helper prints pip package activity and download progress in 5% increments.
+The helper bootstraps UV automatically and prints package activity in 5% increments.
 
 If launch or setup fails, the launcher writes:
 
@@ -71,7 +77,7 @@ No administrator rights required. Delete the extracted source folder to remove t
 ```powershell
 git clone https://github.com/RazorbeamCollectibles/RazorbeamDownloader.git
 cd RazorbeamDownloader
-python -m pip install --user -r requirements-runtime.txt
+python scripts\install_runtime.py
 python app\app.py
 ```
 
@@ -80,8 +86,8 @@ python app\app.py
 Razorbeam Downloader is intended to be packageable with PyInstaller or a similar Python bundler. A typical build flow is:
 
 ```powershell
-pip install -r requirements.txt
-pip install pyinstaller
+uv pip install --python python -r requirements.txt
+uv pip install --python python pyinstaller
 pyinstaller --noconsole --name RazorbeamDownloader app\app.py
 ```
 

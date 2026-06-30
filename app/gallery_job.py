@@ -3,9 +3,10 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from direct_media import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
-from downloaders.filename import format_file_size, strip_emojis
+from downloaders.filename import format_file_size, sanitize_filename_core, strip_emojis
 from filename_rules import basic_utc_filename
 from gallery_files import files_match_md5, find_existing_duplicate_by_md5
+from gallery_images import convert_webp_to_jpg
 from gallery_results import GalleryMetadata
 from gallery_setup import GallerySiteFlags
 from gallery_state import GalleryRunState
@@ -47,6 +48,8 @@ class GalleryTrackingContext:
             is_catbox=self.is_catbox,
             catbox_filename=self.catbox_filename,
             is_booru=self.flags.is_booru,
+            is_ehentai=self.flags.is_ehentai,
+            filesize_format=self.worker.config.get("general", {}).get("filesize_format", "binary"),
         )
 
 
@@ -119,6 +122,20 @@ def create_tracking_job(download_job_cls, extraction_link: str, context: Gallery
                         record_existed_before = True
                     else:
                         record_existed_before = False
+                if context.flags.is_ehentai and not record_existed_before:
+                    converted_path = convert_webp_to_jpg(record_path, worker_id=worker.id)
+                    if converted_path != record_path:
+                        path = converted_path
+                        record_path = converted_path
+                        duplicate_path = find_existing_duplicate_by_md5(record_path, exclude={record_path})
+                        if duplicate_path:
+                            try:
+                                record_path.unlink()
+                            except OSError:
+                                pass
+                            worker._skip_next_gallery_sleep = True
+                            record_path = duplicate_path
+                            record_existed_before = True
                 context.state.record_download_result(
                     url,
                     record_path,
@@ -166,6 +183,8 @@ def _prepare_filename_fields(context: GalleryTrackingContext, kwdict: dict, ext:
     flags = context.flags
     if context.global_utc_filenames:
         kwdict["razorbeam_global_utc"] = basic_utc_filename()
+    if flags.is_twitter:
+        _prepare_twitter_filename_fields(kwdict, _filename_character_limit(context.worker.config.get("general", {})))
     if flags.is_instagram:
         item_number = len(context.state.downloaded) + 1
         kwdict["razorbeam_instagram_suffix"] = (
@@ -177,6 +196,72 @@ def _prepare_filename_fields(context: GalleryTrackingContext, kwdict: dict, ext:
         media_date = kwdict.get("date")
         if hasattr(media_date, "timestamp"):
             kwdict["razorbeam_booru_media_id"] = str(int(media_date.timestamp() * 1_000_000))
+
+
+def _filename_character_limit(general: dict) -> int:
+    try:
+        limit = int(general.get("filename_character_limit", 100))
+    except (TypeError, ValueError):
+        limit = 100
+    return max(25, min(180, limit))
+
+
+def _truncate_sanitized_content(value: str, limit: int) -> str:
+    text = str(value or "")
+    if len(text) <= limit:
+        return text
+    return text[: max(1, limit - 3)].rstrip(" .") + "..."
+
+
+def _prepare_twitter_filename_fields(kwdict: dict, limit: int) -> None:
+    def clean(value, fallback=""):
+        text = strip_emojis(str(value or ""))
+        text = (
+            text.replace("\u2018", "'")
+            .replace("\u2019", "'")
+            .replace("\u201c", '"')
+            .replace("\u201d", '"')
+        )
+        return sanitize_filename_core(text, fallback=fallback)
+
+    user_data = kwdict.get("user") if isinstance(kwdict.get("user"), dict) else {}
+    author_data = kwdict.get("author") if isinstance(kwdict.get("author"), dict) else {}
+    author_text = kwdict.get("author") if isinstance(kwdict.get("author"), str) else ""
+
+    handle = (
+        user_data.get("name")
+        or author_data.get("screen_name")
+        or author_data.get("name")
+        or kwdict.get("username")
+        or author_text
+        or kwdict.get("user")
+    )
+    handle = clean(str(handle).lstrip("@"), fallback="Twitter")
+
+    display = (
+        user_data.get("nick")
+        or author_data.get("nick")
+        or author_data.get("name")
+        or kwdict.get("fullname")
+        or kwdict.get("name")
+        or handle
+    )
+    display = clean(display, fallback=handle or "Twitter")
+
+    content = (
+        kwdict.get("content")
+        or kwdict.get("description")
+        or kwdict.get("title")
+        or kwdict.get("filename")
+        or kwdict.get("id")
+        or "tweet"
+    )
+    content = clean(content, fallback=str(kwdict.get("id") or "tweet"))
+    content = _truncate_sanitized_content(content, limit)
+
+    kwdict["razorbeam_twitter_display"] = display
+    kwdict["razorbeam_twitter_handle"] = handle
+    kwdict["razorbeam_twitter_content"] = content
 
 
 def _capture_catbox_metadata(context: GalleryTrackingContext, url: str) -> None:
@@ -272,7 +357,7 @@ def _emit_before_download_progress(context: GalleryTrackingContext) -> None:
             (TreeColumn.PROGRESS, f"{percent}%"),
             (TreeColumn.BATCH, f"{shown_index}/{context.total_expected}"),
         ])
-    elif context.flags.is_booru or context.is_instagram_collection:
+    elif context.flags.is_booru or context.flags.is_ehentai or context.is_instagram_collection:
         worker.signals.progress.emit(worker.item, [
             (TreeColumn.PROGRESS, "0%"),
             (TreeColumn.BATCH, f"{current_index}/?"),
@@ -290,15 +375,15 @@ def _emit_after_download_progress(context: GalleryTrackingContext) -> None:
         worker.signals.progress.emit(worker.item, [
             (TreeColumn.PROGRESS, f"{percent}%"),
             (TreeColumn.BATCH, f"{shown_count}/{context.total_expected}"),
-            (TreeColumn.SIZE, format_file_size(total_size)),
+            (TreeColumn.SIZE, format_file_size(total_size, worker.config.get("general", {}).get("filesize_format", "binary"))),
         ])
-    elif context.flags.is_booru or context.is_instagram_collection:
+    elif context.flags.is_booru or context.flags.is_ehentai or context.is_instagram_collection:
         worker.signals.progress.emit(worker.item, [
             (TreeColumn.BATCH, f"{len(context.state.downloaded)}/?"),
-            (TreeColumn.SIZE, format_file_size(total_size)),
+            (TreeColumn.SIZE, format_file_size(total_size, worker.config.get("general", {}).get("filesize_format", "binary"))),
         ])
     else:
         worker.signals.progress.emit(worker.item, [
             (TreeColumn.BATCH, "-"),
-            (TreeColumn.SIZE, format_file_size(total_size)),
+            (TreeColumn.SIZE, format_file_size(total_size, worker.config.get("general", {}).get("filesize_format", "binary"))),
         ])

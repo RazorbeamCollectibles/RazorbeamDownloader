@@ -1,9 +1,7 @@
-import os
 import re
 import threading
 import urllib.parse
 from pathlib import Path
-from urllib.parse import unquote, urlparse
 
 
 _RESERVED_OUTPUT_PATHS: set[Path] = set()
@@ -27,13 +25,17 @@ def sanitize_filename_core(text: str, fallback: str = "video") -> str:
     return text or fallback
 
 
-def format_file_size(size_bytes: int | float | None) -> str:
+def format_file_size(size_bytes: int | float | None, mode: str = "binary") -> str:
     if not size_bytes:
         return "-"
     size_bytes = float(size_bytes)
-    if size_bytes < 1_000_000:
-        return f"{size_bytes / 1000:.2f} KB"
-    return f"{size_bytes / 1_000_000:.2f} MB"
+    if str(mode or "").lower() == "decimal":
+        if size_bytes < 1_000_000:
+            return f"{size_bytes / 1000:.2f} KB"
+        return f"{size_bytes / 1_000_000:.2f} MB"
+    if size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.2f} KiB"
+    return f"{size_bytes / (1024 * 1024):.2f} MiB"
 
 
 def source_filename_core_from_url(url: str, fallback: str = "") -> str:

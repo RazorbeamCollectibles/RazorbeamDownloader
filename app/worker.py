@@ -5,12 +5,10 @@ import sys
 import time
 import threading
 import html
-import json
 import subprocess
 from pathlib import Path
 
 from PySide6 import QtCore, QtWidgets
-from booru import is_booru_url
 from cancellation_runtime import sleep_interruptibly
 from direct_media import direct_4chan_title
 from downloaders.direct import direct_download
@@ -21,14 +19,13 @@ from downloaders.segmented import download_segmented_site
 from downloaders.segmented_proxy import download_segmented_proxy
 from downloaders.video_preview import fix_black_first_frame
 from downloaders.youtube_thumbnail import apply_youtube_generated_thumbnail, dearrow_thumbnail_timestamp, embed_thumbnail_image, extract_thumbnail_frame, final_video_candidate, is_playable_video_file, probe_video_duration
-from fourchan import is_thread_url as is_4chan_thread_url
 from http_client import chrome_html_headers, curl_requests
 from output_leases import catbox_display_name, catbox_url_key
 from process_tracker import ProcessTracker
 from runtime_support import looks_like_certificate_failure, looks_like_http_403
 from tool_paths import tool_or_name
-from url_rules import is_twitter_url
-from utils import ItemRoles, TreeColumn
+from url_rules import is_twitter_url, normalize_mirror_url
+from utils import ItemRoles, TreeColumn, ensure_python_deps_path
 from youtube_pipeline import maybe_log_sponsorblock_processing, resolve_batch_display_title
 from worker_run import run_worker_impl
 
@@ -46,12 +43,11 @@ _FOURCHAN_DIRECT_LOCK = threading.Lock()
 _GALLERY_DL_LOCK = threading.Lock()
 _PRIORITY_HLS_LOCK = threading.Lock()
 _PRIORITY_HLS_LAST_REQUEST_AT = 0.0
-_PRIORITY_HLS_REQUEST_GAP_SECONDS = 4.0
 
 IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "gif", "webp", "bmp", "avif"}
 VIDEO_EXTENSIONS = {"mp4", "webm", "m4v", "mov", "avi", "mkv"}
 
-from downloaders.filename import format_file_size, get_unique_path, strip_emojis
+from downloaders.filename import format_file_size, get_unique_path
 
 
 class WorkerSignals(QtCore.QObject):
@@ -127,6 +123,21 @@ class MyLogger:
         ):
             self.worker._had_error = True
             return
+        if "winerror 32" in lower and "being used by another process" in lower:
+            path_match = re.search(r"'([^']+)'", clean)
+            locked_path = path_match.group(1) if path_match else "unknown location"
+            if not locked_path.startswith("\\\\"):
+                locked_path = locked_path.replace("\\\\", "\\")
+            self.worker._file_exists_path = locked_path
+            if not self.worker._file_exists_logged:
+                logger.info(f"Download ({self.id}) File already exists @ {locked_path}")
+                self.worker._file_exists_logged = True
+            self.worker._had_error = True
+            self.signals.progress.emit(self.item, [
+                (TreeColumn.STATUS, "\u26a0\ufe0f"),
+                (ItemRoles.HaltedProgressRole, True),
+            ])
+            return
         # Detect the "no video" case so we can attempt a gallery-dl fallback
         # without marking the overall task as a hard error yet
         if "[piracy]" in lower and "no longer supported" in lower:
@@ -148,7 +159,7 @@ class DownloadWorker(QtCore.QRunnable):
     def __init__(self, item, config, link, path, preset):
         super().__init__()
         self.item: QtWidgets.QTreeWidgetItem = item
-        self.link = link
+        self.link = normalize_mirror_url(link)
         self.path = path
         self.preset = preset
         self.id = self.item.data(0, ItemRoles.IdRole)
@@ -183,6 +194,8 @@ class DownloadWorker(QtCore.QRunnable):
         self._skip_next_gallery_sleep = False
         self._native_playlist_sleep_seconds: float | None = None
         self._catbox_duplicate = False
+        self._file_exists_path: str | None = None
+        self._file_exists_logged = False
         self._cookie_retry_allowed = bool(self.item.data(0, ItemRoles.CookieRetryAllowedRole))
         self._cookie_prompted = bool(self.item.data(0, ItemRoles.CookiePromptedRole))
         self.sleep_seconds = float(self.item.data(0, ItemRoles.SleepSecondsRole) or self._default_sleep_seconds())
@@ -190,17 +203,13 @@ class DownloadWorker(QtCore.QRunnable):
         self.setAutoDelete(True)
 
     def _default_sleep_seconds(self) -> float:
-        link_lower = (self.link or "").lower()
-        if (
-            is_booru_url(self.link)
-            or is_4chan_thread_url(self.link)
-            or "i.4cdn.org" in link_lower
-            or "instagram.com" in link_lower
-            or "imgur.com/a/" in link_lower
-            or "redgifs.com/users/" in link_lower
-        ):
-            return float(self.config["general"].get("default_sleep_seconds", 1.0) or 0.0)
-        return float(self.config["general"].get("youtube_sleep_seconds", 4.0) or 4.0)
+        return float(self.config["general"].get("default_sleep_seconds", 1.25) or 0.0)
+
+    def _filesize_format(self) -> str:
+        return self.config.get("general", {}).get("filesize_format", "binary")
+
+    def _format_file_size(self, size_bytes) -> str:
+        return format_file_size(size_bytes, self._filesize_format())
 
     def _sleep_between_downloads(self) -> None:
         sleep_interruptibly(self, self.sleep_seconds)
@@ -335,11 +344,13 @@ class DownloadWorker(QtCore.QRunnable):
 
     def _wait_for_priority_hls_slot(self) -> None:
         global _PRIORITY_HLS_LAST_REQUEST_AT
+        gap_seconds = max(0.0, float(self.sleep_seconds))
         with _PRIORITY_HLS_LOCK:
             elapsed = time.time() - _PRIORITY_HLS_LAST_REQUEST_AT
-            if elapsed < _PRIORITY_HLS_REQUEST_GAP_SECONDS:
-                delay = _PRIORITY_HLS_REQUEST_GAP_SECONDS - elapsed
-                logger.info(f"Download ({self.id}) Priority host throttle: Sleeping 4 seconds between each download.")
+            if elapsed < gap_seconds:
+                delay = gap_seconds - elapsed
+                plural = "s" if gap_seconds != 1 else ""
+                logger.info(f"Download ({self.id}) Priority host throttle: Sleeping {gap_seconds:g} second{plural} between each download.")
                 sleep_interruptibly(self, delay)
             _PRIORITY_HLS_LAST_REQUEST_AT = time.time()
 
@@ -471,7 +482,7 @@ class DownloadWorker(QtCore.QRunnable):
 
             downloaded_bytes = d.get("downloaded_bytes")
             total_size_bytes = d.get("total_bytes") or d.get("total_bytes_estimate")
-            size_str = format_file_size(downloaded_bytes or total_size_bytes)
+            size_str = self._format_file_size(downloaded_bytes or total_size_bytes)
 
             maybe_log_sponsorblock_processing(self.link, info_dict, self.config, self._logged_sponsorblock_ids)
             self._maybe_log_download_percent(d, percent)
@@ -702,9 +713,13 @@ class DownloadWorker(QtCore.QRunnable):
     def _convert_webp_to_jpg(self):
         """Convert only files created by this worker."""
         try:
+            ensure_python_deps_path()
             from PIL import Image
-        except ImportError:
-            logger.warning(f"Download ({self.id}) PIL (Pillow) is not installed. Webp to JPG conversion skipped.")
+        except ImportError as exc:
+            logger.warning(
+                f"Download ({self.id}) PIL (Pillow) is not usable ({exc}). "
+                "Webp to JPG conversion skipped."
+            )
             return
 
         try:
@@ -750,7 +765,14 @@ class DownloadWorker(QtCore.QRunnable):
             if last_saved not in saved_files:
                 saved_files.append(last_saved)
         if saved_files:
-            self.signals.progress.emit(self.item, [(ItemRoles.SavedFilesRole, saved_files)])
+            size_updates = []
+            try:
+                final_size = sum(Path(path).stat().st_size for path in saved_files if Path(path).is_file())
+                if final_size > 0:
+                    size_updates.append((TreeColumn.SIZE, self._format_file_size(final_size)))
+            except OSError:
+                size_updates = []
+            self.signals.progress.emit(self.item, [(ItemRoles.SavedFilesRole, saved_files), *size_updates])
             if not self._completion_logged:
                 logger.info(f"Download ({self.id}) ({Path(saved_files[-1]).name}) finished.")
                 self._completion_logged = True
@@ -786,6 +808,11 @@ class DownloadWorker(QtCore.QRunnable):
         from downloaders.page_fallbacks import download_jwplayer_sources
 
         return download_jwplayer_sources(self, logger, silent_if_unavailable)
+
+    def _download_dplayer_artplayer_sources(self, silent_if_unavailable: bool = False) -> bool:
+        from downloaders.page_fallbacks import download_dplayer_artplayer_sources
+
+        return download_dplayer_artplayer_sources(self, logger, MyLogger, silent_if_unavailable)
 
     def _download_gelbooru_post(self) -> bool:
         return download_gelbooru_post(self, logger)

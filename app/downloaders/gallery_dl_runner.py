@@ -8,9 +8,12 @@ from urllib.parse import urlparse
 
 from booru import media_mode as get_booru_media_mode
 from cancellation_runtime import fixed_internal_sleep_context, gallery_download_context
+from ehentai import count_gallery_pages as count_ehentai_gallery_pages
+from ehentai import normalize_gallery_url as normalize_ehentai_gallery_url
 from fourchan import count_thread_media as count_4chan_thread_media
 from gallery_files import remove_duplicate_files as remove_duplicate_gallery_files
 from gallery_files import remove_duplicate_files_against_directory as remove_duplicate_gallery_files_against_directory
+from gallery_images import convert_webp_files_to_jpg
 from gallery_files import rename_numbered_gallery_files
 from gallery_job import GalleryTrackingContext, create_tracking_job
 from gallery_results import final_updates as gallery_final_updates
@@ -118,7 +121,7 @@ def fallback_gallery_dl(worker, logger, gallery_lock) -> bool:
     except ImportError:
         logger.error(
             f"Download ({self.id}) gallery-dl is not installed. "
-            "Run: pip install gallery-dl"
+            "Run dependency update from Options > General."
         )
         return False
 
@@ -136,11 +139,22 @@ def fallback_gallery_dl(worker, logger, gallery_lock) -> bool:
     try:
         configure_gallery_base(gdl_config, self.path)
         flags = gallery_site_flags(self.link)
+        if flags.is_ehentai:
+            normalized_link = normalize_ehentai_gallery_url(self.link, self.config, worker_id=self.id)
+            if normalized_link != self.link:
+                logger.info(f"Download ({self.id}) Gallery image page resolved to gallery URL: {normalized_link}")
+                self.link = normalized_link
+                flags = gallery_site_flags(self.link)
+        link_lower = self.link.lower()
         is_instagram = flags.is_instagram
         instagram_private = instagram_privacy_status(self.link) is True if is_instagram else False
         cookie_browser = self.config["general"].get("cookies", "None")
+        if flags.is_ehentai and "exhentai.org" in link_lower and cookie_browser == "None" and not self._cookie_retry_allowed:
+            logger.info(f"Download ({self.id}) ExHentai gallery requires browser cookies.")
+            self._cookie_auth_required = True
+            return False
         if not is_instagram or instagram_private or self._cookie_retry_allowed or cookie_browser != "None":
-            configure_gallery_cookies(gdl_config, self.config)
+            configure_gallery_cookies(gdl_config, self.config, flags)
         configure_gallery_twitter(gdl_config, flags)
 
         is_twitter = flags.is_twitter
@@ -167,6 +181,10 @@ def fallback_gallery_dl(worker, logger, gallery_lock) -> bool:
             total_expected = count_4chan_thread_media(self.link, media_mode)
         elif is_booru:
             total_expected = None
+        elif flags.is_ehentai:
+            total_expected = count_ehentai_gallery_pages(self.link, self.config, worker_id=self.id)
+            if total_expected:
+                logger.info(f"Download ({self.id}) Gallery page count detected: {total_expected}.")
         elif is_instagram:
             total_expected = count_instagram_media_from_url(self.link)
         else:
@@ -280,6 +298,8 @@ def fallback_gallery_dl(worker, logger, gallery_lock) -> bool:
             if is_instagram and count > 1:
                 successful_files = rename_numbered_gallery_files(successful_files)
                 count = len([path for path in successful_files if path.is_file()])
+            successful_files = convert_webp_files_to_jpg(successful_files, worker_id=self.id, enabled=flags.is_ehentai)
+            count = len([path for path in successful_files if path.is_file()])
 
             self._created_files.extend(successful_files)
             self._last_saved_path = successful_files[-1]
@@ -310,6 +330,17 @@ def fallback_gallery_dl(worker, logger, gallery_lock) -> bool:
         detail = str(e) if str(e) and str(e) != "None" else "no downloadable media returned"
         if flags and flags.is_twitter and _recover_twitter_finalize_lock(self, logger, detail):
             return True
+        if flags and flags.is_ehentai and any(
+            marker in detail.lower()
+            for marker in (
+                "authorization",
+                "authentication",
+                "cookies",
+                "login",
+                "blank page",
+            )
+        ):
+            self._cookie_auth_required = True
         logger.error(f"Download ({self.id}) gallery-dl failed: {detail}")
         return False
     finally:

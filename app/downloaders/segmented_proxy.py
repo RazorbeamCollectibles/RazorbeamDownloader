@@ -952,6 +952,10 @@ def _ffmpeg_remux_fragmented_mp4(worker, logger, source_path: Path, final_path: 
         "-y",
         "-i",
         str(source_path),
+        "-map",
+        "0",
+        "-map_metadata",
+        "0",
         "-c",
         "copy",
         "-movflags",
@@ -1132,7 +1136,7 @@ def _download_m4s_sequence(
             self.signals.progress.emit(self.item, [
                 (TreeColumn.PROGRESS, "100%"),
                 (TreeColumn.STATUS, "\u2705"),
-                (TreeColumn.SIZE, format_file_size(final_path.stat().st_size)),
+                (TreeColumn.SIZE, self._format_file_size(final_path.stat().st_size)),
             ])
             logger.info(f"Download ({self.id}) Segmented proxy chunk assembly succeeded.")
             return True
@@ -1204,7 +1208,7 @@ def _download_media_candidate(
             (TreeColumn.TITLE, page_url),
             (TreeColumn.STATUS, "\u23f3"),
             (TreeColumn.PROGRESS, "0%"),
-            (TreeColumn.SIZE, format_file_size(total_size)),
+            (TreeColumn.SIZE, self._format_file_size(total_size)),
         ])
 
         with open(out_path, "wb") as out_file:
@@ -1222,7 +1226,7 @@ def _download_media_candidate(
                 speed = downloaded_size / elapsed if elapsed > 0 else 0
                 self.signals.progress.emit(self.item, [
                     (TreeColumn.PROGRESS, f"{percent:.1f}%" if total_size else "N/A"),
-                    (TreeColumn.SIZE, format_file_size(downloaded_size)),
+                    (TreeColumn.SIZE, self._format_file_size(downloaded_size)),
                 ])
                 if total_size and bucket > last_bucket:
                     last_bucket = bucket

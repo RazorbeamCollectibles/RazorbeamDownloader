@@ -1,24 +1,66 @@
 from __future__ import annotations
 
-import re
 import queue
+import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 
-PROGRESS_RE = re.compile(r"Progress\s+(\d+)\s+of\s+(\d+)", re.IGNORECASE)
-PACKAGE_RE = re.compile(r"^(Collecting|Downloading|Installing collected packages:|Requirement already satisfied:)\s+(.+)")
+APP_DIR = Path(__file__).resolve().parents[1] / "app"
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
+
+from uv_runtime import ensure_uv, runtime_site_dir  # noqa: E402
+
+
+REQUIRED_IMPORTS = ("PySide6", "requests", "tomlkit", "qtawesome", "platformdirs")
 
 
 def emit(message: str) -> None:
     print(message, flush=True)
 
 
-def run_pip(args: list[str]) -> int:
+def validate_runtime(target: Path) -> list[str]:
+    missing = []
+    for package in REQUIRED_IMPORTS:
+        probe = (
+            "import sys; "
+            f"sys.path.insert(0, {str(target)!r}); "
+            f"import {package}"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", probe],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if result.returncode:
+            missing.append(package)
+    return missing
+
+
+def run_uv_install(uv_exe: Path, requirements: Path, target: Path) -> int:
+    if target.exists():
+        shutil.rmtree(target, ignore_errors=True)
+    target.mkdir(parents=True, exist_ok=True)
+
+    command = [
+        str(uv_exe),
+        "pip",
+        "install",
+        "--python",
+        sys.executable,
+        "--target",
+        str(target),
+        "--upgrade",
+        "-r",
+        str(requirements),
+    ]
+    emit(f"uv: installing runtime packages into {target}")
     process = subprocess.Popen(
-        [sys.executable, "-m", "pip", *args],
+        command,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -27,7 +69,6 @@ def run_pip(args: list[str]) -> int:
         bufsize=1,
     )
     assert process.stdout is not None
-
     line_queue: queue.Queue[str | None] = queue.Queue()
 
     def read_output() -> None:
@@ -39,91 +80,33 @@ def run_pip(args: list[str]) -> int:
 
     threading.Thread(target=read_output, daemon=True).start()
 
-    last_bucket = -1
-    active_item = "Python package"
-    install_packages: list[str] = []
-    install_bucket = 0
-    stream_done = False
-    success_seen = False
-    success_seen_at = 0.0
-    success_after_stall = False
+    bucket = 0
+    last_heartbeat = 0.0
     while True:
         try:
             raw_line = line_queue.get(timeout=1.0)
         except queue.Empty:
-            if install_packages and process.poll() is None and install_bucket < 95:
-                install_bucket = min(95, install_bucket + 5)
-                index = min(
-                    len(install_packages) - 1,
-                    max(0, (install_bucket * len(install_packages) - 1) // 100),
-                )
-                emit(f"pip: Installing packages: {install_bucket}% ({install_packages[index]})")
-            elif success_seen and process.poll() is None:
-                import time
-                elapsed = time.monotonic() - success_seen_at
-                if elapsed > 8:
-                    emit("pip: Finalizer did not exit after success; validating installed packages...")
-                    try:
-                        process.terminate()
-                        process.wait(timeout=5)
-                    except Exception:
-                        try:
-                            process.kill()
-                            process.wait(timeout=5)
-                        except Exception:
-                            pass
-                    success_after_stall = True
-                    break
+            if process.poll() is not None:
+                break
+            if bucket < 95:
+                bucket = min(95, bucket + 5)
+                emit(f"uv: installing runtime packages {bucket}%")
+            elif time.monotonic() - last_heartbeat >= 5:
+                last_heartbeat = time.monotonic()
+                emit("uv: still working; waiting for package finalization...")
             continue
         if raw_line is None:
-            stream_done = True
             if process.poll() is not None:
                 break
             continue
         line = raw_line.strip()
-        if not line:
-            continue
+        if line:
+            emit(f"uv: {line}")
 
-        package_match = PACKAGE_RE.search(line)
-        if package_match:
-            active_item = package_match.group(2).strip()
-            last_bucket = -1
-            emit(f"pip: {line}")
-            if line.startswith("Installing collected packages:"):
-                install_packages = [
-                    package.strip()
-                    for package in line.split(":", 1)[1].split(",")
-                    if package.strip()
-                ]
-                install_bucket = 0
-                if install_packages:
-                    emit(f"pip: Installing packages: 0% ({install_packages[0]})")
-            continue
-
-        progress_match = PROGRESS_RE.search(line)
-        if progress_match:
-            current = int(progress_match.group(1))
-            total = max(int(progress_match.group(2)), 1)
-            bucket = min(100, (current * 100 // total) // 5 * 5)
-            if bucket != last_bucket:
-                last_bucket = bucket
-                emit(f"pip: {active_item}: {bucket}%")
-            continue
-
-        emit(f"pip: {line}")
-        if line.startswith("Successfully installed ") and install_packages:
-            emit("pip: Installing packages: 100%")
-            install_packages = []
-            import time
-            success_seen = True
-            success_seen_at = time.monotonic()
-
-        if stream_done and process.poll() is not None:
-            break
-
-    if process.poll() is None:
-        return process.wait()
-    return 0 if success_after_stall else process.returncode
+    code = process.wait()
+    if code == 0:
+        emit("uv: installing runtime packages 100%")
+    return code
 
 
 def main() -> int:
@@ -133,13 +116,23 @@ def main() -> int:
         emit(f"Missing requirements file: {requirements}")
         return 1
 
-    emit("Updating pip...")
-    code = run_pip(["install", "--user", "--upgrade", "pip", "--progress-bar", "raw"])
+    try:
+        uv_exe = ensure_uv(emit)
+    except Exception as exc:
+        emit(f"uv bootstrap failed: {exc}")
+        return 1
+
+    target = runtime_site_dir()
+    code = run_uv_install(uv_exe, requirements, target)
     if code:
         return code
 
-    emit("Installing Razorbeam Downloader runtime packages...")
-    return run_pip(["install", "--user", "--upgrade", "-r", str(requirements), "--progress-bar", "raw"])
+    missing = validate_runtime(target)
+    if missing:
+        emit("uv: runtime validation failed; missing " + ", ".join(missing))
+        return 1
+    emit("uv: runtime packages validated.")
+    return 0
 
 
 if __name__ == "__main__":

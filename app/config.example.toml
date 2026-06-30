@@ -19,6 +19,10 @@ use_today_date = true
 pull_cookies_on_launch = false
 last_browser_dir = ""
 utc_filenames_only = false
+instagram_social_filename = true
+twitter_social_filename = true
+sadpanda_disable_date = false
+filename_character_limit = 100
 4chan_remember_download_option = false
 4chan_remembered_download_option = ""
 4chan_utc_filenames = false
@@ -28,6 +32,7 @@ booru_utc_filenames = false
 booru_print_date = false
 booru_download_option = ""
 font_size_mode = 0
+filesize_format = "binary"
 col_ratios = [0.448, 0.110, 0.215, 0.072, 0.155]
 run_on_startup = false
 site_blacklist = []
@@ -37,7 +42,7 @@ sponsorblock_remove = false
 sponsorblock_mode = "chapters"
 sponsorblock_categories = ["sponsor", "selfpromo", "interaction", "intro", "outro", "preview", "poi_highlight", "music_offtopic"]
 youtube_thumbnail_option = "community"
-default_sleep_seconds = 1
+default_sleep_seconds = 1.25
 
 [presets]
 best = "-f bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"

@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+import logging
+
+from PySide6 import QtWidgets
+
 from utils import BIN_DIR, ROOT
+
+logger = logging.getLogger(__name__)
 
 
 class AppBindingsMixin:
@@ -48,8 +54,18 @@ class AppBindingsMixin:
         self.cb_run_on_startup.toggled.connect(self.on_run_on_startup_toggled)
         self.pb_site_blacklist.clicked.connect(self.open_site_blacklist_dialog)
         self.dd_font_size.currentIndexChanged.connect(self.on_font_size_changed)
+        self.dd_filesize_format.currentIndexChanged.connect(
+            lambda idx: self.config["general"].update(
+                {"filesize_format": self.dd_filesize_format.itemData(idx) or "binary"}
+            )
+        )
         self.sb_default_sleep.valueChanged.connect(lambda value: [self.config["general"].update({"default_sleep_seconds": value}), self.reset_last_clipboard()])
         self.cb_utc_filename.toggled.connect(lambda checked: [self.config["general"].update({"utc_filenames_only": checked}), self.reset_last_clipboard()])
+        self.cb_instagram_social_filename.toggled.connect(self.on_instagram_social_filename_toggled)
+        self.cb_twitter_social_filename.toggled.connect(self.on_twitter_social_filename_toggled)
+        self.cb_sadpanda_disable_date.toggled.connect(lambda checked: [self.config["general"].update({"sadpanda_disable_date": checked}), self.reset_last_clipboard()])
+        self.sb_filename_character_limit.editingFinished.connect(self.on_filename_character_limit_finished)
+        self.sb_filename_character_limit.valueChanged.connect(self.on_filename_character_limit_value_changed)
         self.cb_4chan_filename.toggled.connect(lambda checked: [self.config["general"].update({"4chan_only_filename": checked}), self.reset_last_clipboard()])
         self.cb_4chan_utc_filename.toggled.connect(lambda checked: [self.config["general"].update({"4chan_utc_filenames": checked}), self.reset_last_clipboard()])
         self.cb_4chan_print_date.toggled.connect(lambda checked: [self.config["general"].update({"4chan_print_date": checked}), self.reset_last_clipboard()])
@@ -80,6 +96,36 @@ class AppBindingsMixin:
         self.action_open_bin_folder.triggered.connect(lambda: self.open_folder(BIN_DIR))
         self.action_open_log_folder.triggered.connect(lambda: self.open_folder(ROOT))
         self.action_exit.triggered.connect(self.close)
+
+    def on_instagram_social_filename_toggled(self, checked):
+        self.config["general"].update({"instagram_social_filename": checked})
+        logger.info("Instagram social filename format %s.", "enabled" if checked else "disabled")
+        self.reset_last_clipboard()
+
+    def on_twitter_social_filename_toggled(self, checked):
+        self.config["general"].update({"twitter_social_filename": checked})
+        logger.info("Twitter/X social filename format %s.", "enabled" if checked else "disabled")
+        self.reset_last_clipboard()
+
+    def on_filename_character_limit_value_changed(self, value):
+        if 25 <= int(value) <= 180:
+            self.config["general"].update({"filename_character_limit": int(value)})
+            self.reset_last_clipboard()
+
+    def on_filename_character_limit_finished(self):
+        value = int(self.sb_filename_character_limit.value())
+        if not 25 <= value <= 180:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Invalid character limit",
+                "Character limit must be between 25 and 180 due to File Explorer constraints.",
+            )
+            value = max(25, min(180, value))
+            blocked = self.sb_filename_character_limit.blockSignals(True)
+            self.sb_filename_character_limit.setValue(value)
+            self.sb_filename_character_limit.blockSignals(blocked)
+        self.config["general"].update({"filename_character_limit": value})
+        self.reset_last_clipboard()
 
     def update_date_widgets(self):
         no_date = (self.dd_date.currentText() == "No date")

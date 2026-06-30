@@ -25,6 +25,54 @@ def strip_emojis(value: str) -> str:
     return ''.join(ch for ch in value if ord(ch) < 0x10000)
 
 
+PLAYER_MEDIA_EXTENSIONS = ("m3u8", "mpd", "mp4", "webm", "m4v", "flv")
+
+
+def _player_media_candidate_key(url: str) -> tuple[int, int, int, int]:
+    lower = url.lower()
+    quality_match = re.search(r"(?<!\d)(\d{3,4})p(?!\d)", lower)
+    quality = int(quality_match.group(1)) if quality_match else 0
+    streaming_bonus = 2 if ".m3u8" in lower else 1 if ".mpd" in lower else 0
+    mp4_bonus = 1 if ".mp4" in lower else 0
+    penalty = 1 if any(word in lower for word in ("thumb", "thumbnail", "sprite", "preview", "trailer", "vast", "ads.")) else 0
+    return (-penalty, streaming_bonus, quality, mp4_bonus + len(url))
+
+
+def _extract_player_media_urls(page: str, base_url: str) -> list[str]:
+    scripts = [html.unescape(page).replace("\\/", "/"), *unpack_packed_js_blocks(page)]
+    media_urls: list[str] = []
+    extension_pattern = "|".join(PLAYER_MEDIA_EXTENSIONS)
+    marker_pattern = re.compile(r"\b(?:new\s+)?(?:DPlayer|Artplayer)\b|artplayer-plugin-(?:hls|dash)|dplayer", re.I)
+    url_pattern = re.compile(
+        rf"""(?:url|src|file)\s*:\s*['\"]([^'\"]+?\.(?:{extension_pattern})(?:\?[^'\"]*)?)['\"]""",
+        re.I,
+    )
+    absolute_pattern = re.compile(rf"https?://[^\"'<> ]+?\.(?:{extension_pattern})(?:\?[^\"'<> ]*)?", re.I)
+    source_pattern = re.compile(
+        rf"""<source\b[^>]+src=['\"]([^'\"]+?\.(?:{extension_pattern})(?:\?[^'\"]*)?)['\"][^>]*>""",
+        re.I,
+    )
+
+    for script in scripts:
+        if not marker_pattern.search(script):
+            continue
+        for match in url_pattern.finditer(script):
+            media_urls.append(urllib.parse.urljoin(base_url, html.unescape(match.group(1)).strip()))
+        for match in source_pattern.finditer(script):
+            media_urls.append(urllib.parse.urljoin(base_url, html.unescape(match.group(1)).strip()))
+        for match in absolute_pattern.finditer(script):
+            media_urls.append(html.unescape(match.group(0)).rstrip(").,;"))
+        for encoded_match in re.finditer(r"""(?:url|src|file)\s*:\s*['\"]([^'\"]{12,2000})['\"]""", script, re.I):
+            for decoded_url in decode_media_url_candidates(encoded_match.group(1), PLAYER_MEDIA_EXTENSIONS):
+                media_urls.append(decoded_url)
+
+    deduped = list(dict.fromkeys(media_urls))
+    return [
+        url for url in deduped
+        if not any(word in url.lower() for word in ("thumbnail", "sprite", "preview", "trailer", "vast", "ads."))
+    ]
+
+
 def download_video_map(worker, logger, silent_if_unavailable: bool = False) -> bool:
     self = worker
     """Fallback for pages that expose a hidden post-id to media-path map."""
@@ -160,11 +208,7 @@ def download_video_map(worker, logger, silent_if_unavailable: bool = False) -> b
                     percent_str = f"{downloaded_size / total_size * 100:.1f}%" if total_size else "N/A"
                     elapsed = time.time() - start_time
                     speed = downloaded_size / elapsed if elapsed > 0 else 0
-                    size_str = (
-                        f"{downloaded_size / 1000:.2f} KB"
-                        if downloaded_size < 1_000_000
-                        else f"{downloaded_size / 1_000_000:.2f} MB"
-                    )
+                    size_str = self._format_file_size(downloaded_size)
                     self.signals.progress.emit(self.item, [
                         (TreeColumn.SIZE, size_str),
                         (TreeColumn.PROGRESS, percent_str),
@@ -175,7 +219,7 @@ def download_video_map(worker, logger, silent_if_unavailable: bool = False) -> b
         self._created_files.append(out_path)
         self._last_saved_path = out_path
         self.signals.progress.emit(self.item, [
-            (TreeColumn.SIZE, f"{out_path.stat().st_size / 1_000_000:.2f} MB"),
+            (TreeColumn.SIZE, self._format_file_size(out_path.stat().st_size)),
             (TreeColumn.PROGRESS, "100%"),
             (TreeColumn.STATUS, "\u2705"),
         ])
@@ -401,6 +445,108 @@ def download_vidara_stream(worker, logger, worker_logger_cls, silent_if_unavaila
         ])
         return False
 
+
+
+def download_dplayer_artplayer_sources(worker, logger, worker_logger_cls, silent_if_unavailable: bool = False) -> bool:
+    self = worker
+    """Fallback for DPlayer and ArtPlayer pages that expose video.url or quality URLs."""
+    try:
+        curl_requests()
+    except Exception as e:
+        if not silent_if_unavailable:
+            logger.error(f"Download ({self.id}) DPlayer/ArtPlayer fallback unavailable: curl-cffi unavailable: {e}")
+        return False
+
+    try:
+        headers = chrome_html_headers(self.link)
+        add_browser_cookie_header(headers, self.config, self.link, worker_id=self.id, purpose="DPlayer/ArtPlayer fallback")
+        session = chrome_session()
+        response = session.get(self.link, headers=headers, timeout=20)
+        response.raise_for_status()
+        page = html.unescape(response.text).replace("\\/", "/")
+        if not re.search(r"\b(?:new\s+)?(?:DPlayer|Artplayer)\b|artplayer-plugin-(?:hls|dash)|dplayer", page, re.I):
+            if not silent_if_unavailable:
+                logger.error(f"Download ({self.id}) DPlayer/ArtPlayer method failed: player markers not found.")
+            return False
+
+        media_urls = _extract_player_media_urls(page, self.link)
+        if not media_urls:
+            if not silent_if_unavailable:
+                logger.error(f"Download ({self.id}) DPlayer/ArtPlayer method failed: media source not found.")
+            return False
+
+        title_match = re.search(r"<title>\s*(.*?)\s*</title>", page, re.I | re.S)
+        title = html.unescape(title_match.group(1)).strip() if title_match else "video"
+        title = re.sub(r"\s+on\s+[^-]+$", "", title, flags=re.I)
+        title = re.sub(r"^\s*Watch\s+", "", title, flags=re.I)
+        title = re.sub(r"\s+", " ", title).strip() or "video"
+        filename_core = re.sub(r'[\\/*?:"<>|]', "", title).strip().rstrip(".") or "video"
+
+        date_format = self.config["general"].get("date_format", 0)
+        if date_format != 2:
+            import datetime
+            date_str = datetime.date.today().strftime("%Y-%m-%d")
+            if date_format == 0:
+                filename_core = f"{filename_core} - {date_str}"
+            elif date_format == 1:
+                filename_core = f"{date_str} - {filename_core}"
+
+        media_url = sorted(media_urls, key=_player_media_candidate_key, reverse=True)[0]
+        out_dir = Path(self.path)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        outtmpl = str(out_dir / f"{filename_core}.%(ext)s")
+        before_files = set(out_dir.glob(f"{filename_core}.*"))
+        ydl_headers = {
+            "User-Agent": headers["User-Agent"],
+            "Referer": self.link,
+        }
+        ydl_opts = {
+            "outtmpl": {"default": outtmpl},
+            "logger": worker_logger_cls(self.signals, self.item, self.id, self),
+            "progress_hooks": [self.progress_hook],
+            "noprogress": True,
+            "quiet": True,
+            "warn_when_outdated": False,
+            "http_headers": ydl_headers,
+            "overwrites": True,
+        }
+        ffmpeg_exe = installed_or_system_tool("ffmpeg")
+        if ffmpeg_exe:
+            ydl_opts["ffmpeg_location"] = ffmpeg_exe
+
+        previous_title_override = self._display_title_override
+        self._display_title_override = title
+        self.signals.progress.emit(self.item, [
+            (TreeColumn.TITLE, title),
+            (TreeColumn.STATUS, "\u23f3"),
+            (TreeColumn.PROGRESS, "0%"),
+        ])
+        logger.info(f"Download ({self.id}) DPlayer/ArtPlayer media source detected. Downloading player source.")
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                run_ytdlp_download(self, ydl, [media_url])
+        finally:
+            self._display_title_override = previous_title_override
+
+        new_files = [path for path in out_dir.glob(f"{filename_core}.*") if path not in before_files and path.is_file()]
+        if not new_files:
+            new_files = [path for path in out_dir.glob(f"{filename_core}.*") if path.is_file()]
+        if new_files:
+            self._last_saved_path = max(new_files, key=lambda path: path.stat().st_mtime)
+            self._created_files.append(self._last_saved_path)
+        self.signals.progress.emit(self.item, [(TreeColumn.TITLE, title)])
+        logger.info(f"Download ({self.id}) DPlayer/ArtPlayer fallback succeeded.")
+        return True
+
+    except Exception as e:
+        if self._stop:
+            logger.info(f"Download ({self.id}) stopped.")
+            self.signals.progress.emit(self.item, [(TreeColumn.STATUS, "\u26a0\ufe0f")])
+            return False
+        self._note_403(e)
+        logger.error(f"Download ({self.id}) DPlayer/ArtPlayer fallback failed: {e!r}")
+        self.signals.progress.emit(self.item, [(TreeColumn.STATUS, "\u274c")])
+        return False
 
 
 def download_jwplayer_sources(worker, logger, silent_if_unavailable: bool = False) -> bool:
