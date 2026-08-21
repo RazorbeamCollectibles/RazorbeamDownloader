@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import html
 import json
-import logging
 import re
 import shutil
 import subprocess
@@ -14,12 +13,13 @@ from urllib.parse import urlparse
 import yt_dlp
 
 from cancellation_runtime import run_ytdlp_download
-from downloaders.filename import format_file_size, get_unique_path, release_reserved_output_path, reserve_unique_output_path, sanitize_filename_core, source_filename_core_from_url
+from downloaders.filename import get_unique_path, release_reserved_output_path, reserve_unique_output_path, sanitize_filename_core, source_filename_core_from_url
 from downloaders.segmented_proxy_capture import capture_runtime_media
 from filename_rules import apply_date_format, basic_utc_filename
 from http_client import add_browser_cookie_header, chrome_html_headers, chrome_media_headers, chrome_session, curl_requests
+from runtime_support import apply_yt_dlp_resume_policy
 from tool_paths import installed_or_system_tool
-from utils import LOCAL_DATA_DIR, TreeColumn
+from utils import TreeColumn
 
 
 class _QuietProbeLogger:
@@ -735,18 +735,17 @@ def _download_manifest(worker, logger, worker_logger_cls, manifest_url: str, pag
         before_files = set(out_dir.glob(f"{reserved_output_path.stem}.*"))
         headers = _headers_for(manifest_url, page_url)
         headers = _add_cookie_header(headers, cookie_jar, manifest_url)
-        ydl_opts = {
+        ydl_opts = apply_yt_dlp_resume_policy({
             "outtmpl": {"default": outtmpl},
             "logger": _QuietProbeLogger(),
             "progress_hooks": [self.progress_hook],
             "noprogress": True,
             "quiet": True,
             "warn_when_outdated": False,
-            "overwrites": True,
             "http_headers": headers,
             "external_downloader": {"default": "ffmpeg"},
             "hls_prefer_native": False,
-        }
+        })
         ffmpeg_exe = installed_or_system_tool("ffmpeg")
         if ffmpeg_exe:
             ydl_opts["ffmpeg_location"] = ffmpeg_exe
@@ -1046,8 +1045,8 @@ def _download_m4s_sequence(
         if not init_bytes:
             if _captured_headers_missing_cookie(self, init_url):
                 logger.info(
-                    f"Download ({self.id}) Segmented proxy imported capture is missing Cookie headers; "
-                    "sanitized HAR export likely removed required signed session data."
+                    f"Download ({self.id}) Segmented proxy captured browser request is missing Cookie headers; "
+                    "signed session data unavailable."
                 )
             logger.info(f"Download ({self.id}) Segmented proxy chunk sequence rejected: init segment unavailable.")
             continue

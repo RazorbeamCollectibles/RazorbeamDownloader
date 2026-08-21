@@ -3,23 +3,27 @@ from __future__ import annotations
 import logging
 import shlex
 import urllib.parse
+from pathlib import Path
 
 from booru import is_booru_url, is_gelbooru_list_url, is_gelbooru_post_url
 from cancellation_runtime import run_ytdlp_download
 from filename_rules import basic_utc_filename
 from fourchan import is_archive_url as is_4chan_archive_url, is_thread_url as is_4chan_thread_url
-from http_client import chrome_html_headers
+from http_client import chrome_html_headers, chrome_media_headers
 from instagram import is_reel_url as is_instagram_reel_url
 from instagram import privacy_status as instagram_privacy_status
 from output_leases import CATBOX_TRANSFERS, catbox_url_from_info, catbox_url_key, resolve_tco_catbox_url
-from runtime_support import stored_cookie_file
+from runtime_support import apply_yt_dlp_resume_policy, stored_cookie_file
 from tool_paths import installed_or_system_tool
+from downloaders.tiktok_audio import ensure_tiktok_audio
+from downloaders.tiktok_profile import is_tiktok_profile_url, resolve_tiktok_profile_input
 from url_rules import SEGMENTED_SITE_MARKER
-from url_rules import is_auth_gated_profile_host_url, is_ehentai_url, is_encoded_hls_url, is_extractor_managed_url, is_priority_hls_host_url
+from url_rules import is_auth_gated_profile_host_url, is_ehentai_url, is_encoded_hls_url, is_extractor_managed_url, is_feed_url, is_priority_hls_host_url, is_profile_post_media_url
+from url_rules import is_reddit_url
 from url_rules import is_segmented_proxy_url, is_special_video_host_url, is_twitter_url, is_vidara_url, is_youtube_collection_url
-from url_rules import needs_browser_impersonation, needs_chrome_headers
+from url_rules import needs_browser_impersonation, needs_chrome_headers, preflight_url_failure
 from utils import ItemRoles, TreeColumn
-from youtube_pipeline import configure_youtube_postprocessors, install_prepare_filename_hook, is_youtube_url
+from youtube_pipeline import collection_has_completed_output, configure_youtube_postprocessors, install_prepare_filename_hook, is_youtube_url
 
 _NATIVE_RUNTIME_LOGGED = False
 
@@ -63,9 +67,65 @@ def _is_redgifs_user_url(link: str) -> bool:
 
 
 def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_factory):
+    preflight_failure = preflight_url_failure(self.link)
+    if preflight_failure:
+        logger.error(f"Download ({self.id}) {preflight_failure}")
+        self._had_error = True
+        self.signals.progress.emit(self.item, [
+            (TreeColumn.STATUS, "\u274c"),
+            (TreeColumn.BATCH_AMOUNT, "-"),
+        ])
+        self.emit_finished()
+        return
+
+    if self.config.get("general", {}).get("archive_selected_files"):
+        self._download_archive_selection()
+        self.emit_finished()
+        return
+
+    if self._webpage_retry:
+        from downloaders.webpage import save_webpage
+
+        save_webpage(
+            self,
+            logger,
+            prefer_rendered=True,
+            article_mode=True,
+        )
+        self.emit_finished()
+        return
+
+    from downloaders.webpage import is_known_article_publisher_url, save_webpage
+
+    if is_known_article_publisher_url(self.link):
+        logger.info(f"Download ({self.id}) Known article publisher detected. Using offline webpage archive path.")
+        save_webpage(self, logger, prefer_rendered=True, article_mode=True)
+        self.emit_finished()
+        return
+
+    if is_profile_post_media_url(self.link):
+        from downloaders.profile_post_media import download_profile_post_media
+
+        logger.info(f"Download ({self.id}) Profile/post media page detected. Using content-only resolver.")
+        download_profile_post_media(self, logger)
+        self.emit_finished()
+        return
+
     # ------------------------------------------------------------------
     # Custom direct CDN / file intercept branch
     # ------------------------------------------------------------------
+    if is_feed_url(self.link):
+        logger.error(
+            f"Download ({self.id}) RSS/feed URL detected; RBD will not download feed entries as media."
+        )
+        self._had_error = True
+        self.signals.progress.emit(self.item, [
+            (TreeColumn.STATUS, "\u274c"),
+            (TreeColumn.BATCH_AMOUNT, "-"),
+        ])
+        self.emit_finished()
+        return
+
     resolved_catbox_url = resolve_tco_catbox_url(self.link)
     if resolved_catbox_url:
         logger.info(f"Download ({self.id}) t.co redirect resolved to Catbox media: {resolved_catbox_url}")
@@ -121,8 +181,7 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
     if (
         "coomer." in link_lower
         or "imgur.com" in link_lower
-        or "i.redd.it" in link_lower
-        or "preview.redd.it" in link_lower
+        or is_reddit_url(self.link)
         or ("instagram.com" in link_lower and not is_instagram_reel_url(self.link))
         or is_catbox
         or is_twitter_url(self.link)
@@ -158,6 +217,11 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
                 self.signals.progress.emit(self.item, [(TreeColumn.STATUS, "\u274c")])
                 self.emit_finished()
                 return
+            elif is_reddit_url(self.link):
+                logger.info(f"Download ({self.id}) gallery-dl Reddit output was not usable; skipping generic fallbacks.")
+                self.signals.progress.emit(self.item, [(TreeColumn.STATUS, "\u274c")])
+                self.emit_finished()
+                return
             else:
                 logger.info(f"Download ({self.id}) gallery-dl output was not usable.")
                 self.signals.progress.emit(self.item, [(TreeColumn.STATUS, "❌")])
@@ -189,6 +253,11 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
                 return
             logger.info(f"Download ({self.id}) gallery-dl Twitter extractor failed; trying native fallback.")
             self.signals.progress.emit(self.item, [(TreeColumn.STATUS, "⏳")])
+        elif is_reddit_url(self.link):
+            logger.info(f"Download ({self.id}) gallery-dl Reddit extractor failed; skipping generic fallbacks.")
+            self.signals.progress.emit(self.item, [(TreeColumn.STATUS, "\u274c")])
+            self.emit_finished()
+            return
         else:
             self.signals.progress.emit(self.item, [(TreeColumn.STATUS, "❌")])
             self.emit_finished()
@@ -262,6 +331,21 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
         self._download_segmented_site()
         return
 
+    is_tiktok_profile = is_tiktok_profile_url(self.link)
+    native_urls = None
+    if is_tiktok_profile:
+        logger.info(f"Download ({self.id}) TikTok profile detected. Resolving public profile identifier.")
+        try:
+            resolved_tiktok_input = resolve_tiktok_profile_input(self.link, self.config, self.id)
+        except Exception as exc:
+            resolved_tiktok_input = None
+            logger.info(f"Download ({self.id}) TikTok profile identifier lookup failed: {exc!r}")
+        if resolved_tiktok_input:
+            native_urls = [resolved_tiktok_input]
+            logger.info(f"Download ({self.id}) TikTok public profile identifier resolved. Starting batch download.")
+        else:
+            logger.info(f"Download ({self.id}) TikTok profile identifier unavailable; trying native profile extraction.")
+
     logger.info(f"Download ({self.id}) starting native execution: {self.link}")
     self.signals.progress.emit(self.item, [(TreeColumn.STATUS, "⏳")])
 
@@ -296,10 +380,11 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
     ydl_opts['quiet'] = True
     ydl_opts['warn_when_outdated'] = False
     ydl_opts['age_limit'] = 18
-    ydl_opts['overwrites'] = True
+    apply_yt_dlp_resume_policy(ydl_opts)
     is_youtube_collection = is_youtube_collection_url(self.link)
     is_redgifs_user = _is_redgifs_user_url(self.link)
-    ydl_opts['noplaylist'] = not is_youtube_collection
+    is_native_collection = is_youtube_collection or is_redgifs_user or is_tiktok_profile
+    ydl_opts['noplaylist'] = not is_native_collection
     if is_youtube_collection:
         ydl_opts['sleep_interval'] = self.sleep_seconds
         ydl_opts['max_sleep_interval'] = self.sleep_seconds
@@ -308,6 +393,11 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
     elif is_redgifs_user:
         plural = "s" if self.sleep_seconds != 1 else ""
         logger.info(f"Download ({self.id}) Redgifs batch detected: Sleeping {self.sleep_seconds:g} second{plural} between each download.")
+    elif is_tiktok_profile:
+        ydl_opts['sleep_interval'] = self.sleep_seconds
+        ydl_opts['max_sleep_interval'] = self.sleep_seconds
+        plural = "s" if self.sleep_seconds != 1 else ""
+        logger.info(f"Download ({self.id}) TikTok batch detected: Sleeping {self.sleep_seconds:g} second{plural} between each download.")
     ydl_opts['extract_flat'] = False
     if needs_browser_impersonation(self.link):
         ydl_opts['impersonate'] = 'chrome'
@@ -381,6 +471,17 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
 
     ydl_opts["match_filter"] = collision_match_filter
 
+    collection_baseline_paths = set()
+    if is_youtube_collection:
+        try:
+            collection_baseline_paths = {
+                str(path.resolve())
+                for path in Path(self.path).iterdir()
+                if path.is_file()
+            }
+        except OSError:
+            collection_baseline_paths = set()
+
     success = True
     stopped_logged = False
     try:
@@ -432,30 +533,97 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
                 "player_client=android_vr,web_embedded;player_skip=webpage,configs",
             )
 
-        def execute_native_download(options):
+        def execute_native_download(options, urls=None, filename_link=None, source_metadata=None):
             self._had_error = False
             self._file_exists_path = None
+
+            def accept_partial_collection_success() -> bool:
+                if not is_youtube_collection or not self._native_playlist_seen:
+                    return False
+                if not collection_has_completed_output(
+                    self._created_files,
+                    self._last_saved_path,
+                    self.path,
+                    collection_baseline_paths,
+                ):
+                    return False
+                self._had_error = False
+                if not self._native_playlist_recovery_logged:
+                    logger.info(
+                        f"Download ({self.id}) YouTube playlist completed; "
+                        "unavailable entries were skipped."
+                    )
+                    self._native_playlist_recovery_logged = True
+                return True
+
+            effective_metadata = source_metadata if source_metadata is not None else self._try_prefetch_reddit_media_metadata()
+            effective_filename_link = filename_link or (self.source_link if effective_metadata else self.link)
             with yt_dlp.YoutubeDL(options) as ydl:
-                install_prepare_filename_hook(ydl, self.link, self.config, basic_utc_filename())
+                install_prepare_filename_hook(
+                    ydl,
+                    effective_filename_link,
+                    self.config,
+                    basic_utc_filename(),
+                    effective_metadata,
+                )
                 try:
-                    run_ytdlp_download(self, ydl, [self.link])
+                    run_ytdlp_download(self, ydl, urls or [self.link])
                 except Exception:
                     if self._file_exists_path:
                         raise FileExistsError(self._file_exists_path)
+                    if accept_partial_collection_success():
+                        return
                     raise
             if self._file_exists_path:
                 raise FileExistsError(self._file_exists_path)
-            if self._had_error:
+            if self._had_error and not accept_partial_collection_success():
                 raise yt_dlp.utils.DownloadError("Native extractor reported errors.")
 
+        def try_twitter_mirror_recovery() -> bool:
+            reason = "rate-limit" if getattr(self, "_twitter_rate_limited", False) else "extractor"
+            logger.info(f"Download ({self.id}) Twitter/X {reason} recovery: checking mirror API.")
+            result = self._fetch_twitter_mirror_media()
+            if not result:
+                return False
+            logger.info(f"Download ({self.id}) Twitter/X mirror API found media. Downloading direct media.")
+            fallback_options = dict(ydl_opts)
+            fallback_options["noplaylist"] = True
+            headers = dict(fallback_options.get("http_headers") or {})
+            headers.update(chrome_media_headers(self.link))
+            fallback_options["http_headers"] = headers
+            try:
+                self._had_error = False
+                execute_native_download(
+                    fallback_options,
+                    urls=[result.url],
+                    filename_link=self.link,
+                    source_metadata=result.metadata,
+                )
+            except FileExistsError:
+                raise
+            except yt_dlp.utils.DownloadCancelled:
+                raise
+            except Exception as exc:
+                if self._stop:
+                    raise
+                logger.info(f"Download ({self.id}) Twitter/X mirror media download failed: {exc!r}")
+                self._had_error = True
+                return False
+            return self._validate_created_media()
+
         try:
-            execute_native_download(live_browser_ydl_opts if prefer_authenticated_youtube else ydl_opts)
+            execute_native_download(
+                live_browser_ydl_opts if prefer_authenticated_youtube else ydl_opts,
+                urls=native_urls,
+            )
         except yt_dlp.utils.DownloadCancelled:
             raise
         except FileExistsError:
             success = False
         except Exception:
             if self._stop:
+                raise
+            if self._terminal_source_failure:
                 raise
             recovered_with_live_cookies = False
             if is_youtube and live_browser_ydl_opts is not None and not prefer_authenticated_youtube:
@@ -472,6 +640,8 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
                     raise
                 except Exception:
                     if self._stop:
+                        raise
+                    if self._terminal_source_failure:
                         raise
                 else:
                     recovered_with_live_cookies = True
@@ -492,6 +662,8 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
                     raise
                 except Exception:
                     if self._stop:
+                        raise
+                    if self._terminal_source_failure:
                         raise
                     logger.info(
                         f"Download ({self.id}) YouTube webpage extraction failed; "
@@ -522,9 +694,29 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
         ])
         success = False
     except Exception as e:
-        logger.error(f"Download ({self.id}) failed: {e!r}")
-        self.signals.progress.emit(self.item, [(TreeColumn.STATUS, "❌")])
-        success = False
+        if (
+            is_youtube_collection
+            and self._native_playlist_seen
+            and collection_has_completed_output(
+                self._created_files,
+                self._last_saved_path,
+                self.path,
+                collection_baseline_paths,
+            )
+            and not self._stop
+        ):
+            if not self._native_playlist_recovery_logged:
+                logger.info(
+                    f"Download ({self.id}) YouTube playlist completed; "
+                    "unavailable entries were skipped."
+                )
+                self._native_playlist_recovery_logged = True
+            self._had_error = False
+            success = True
+        else:
+            logger.error(f"Download ({self.id}) failed: {e!r}")
+            self.signals.progress.emit(self.item, [(TreeColumn.STATUS, "❌")])
+            success = False
 
     finally:
         completed_path = self._final_video_candidate()
@@ -549,6 +741,19 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
     if self._file_exists_path:
         self.signals.finished.emit(self.id)
         return
+
+    if (not success or self._had_error) and self._terminal_source_failure:
+        logger.info(
+            f"Download ({self.id}) Remaining fallbacks skipped: "
+            "source host is unavailable."
+        )
+        self.signals.progress.emit(self.item, [(TreeColumn.STATUS, "\u274c")])
+        self.emit_finished()
+        return
+
+    if success and not self._had_error and not self._validate_created_media():
+        success = False
+        self._had_error = True
 
     used_fallback = False
     def log_saved_after_fallback():
@@ -603,11 +808,34 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
         self.emit_finished()
         return
 
-    if (not success or self._had_error) and not self._stop and is_twitter_url(self.link):
+    if (not success or self._had_error) and not self._stop and is_tiktok_profile:
         logger.info(
-            f"Download ({self.id}) Twitter extractor paths exhausted; "
+            f"Download ({self.id}) TikTok profile extractor paths exhausted; "
+            "skipping unrelated webpage and player fallbacks."
+        )
+        self.signals.progress.emit(self.item, [(TreeColumn.STATUS, "\u274c")])
+        self.emit_finished()
+        return
+
+    if (not success or self._had_error) and not self._stop and is_twitter_url(self.link):
+        if try_twitter_mirror_recovery():
+            logger.info(f"Download ({self.id}) Fallback result: Twitter/X mirror API recovery succeeded.")
+            used_fallback = True
+            success = True
+            self._had_error = False
+        else:
+            logger.info(
+                f"Download ({self.id}) Twitter extractor paths exhausted; "
+                "skipping generic page fallbacks to avoid unrelated embedded media."
+            )
+
+    if (not success or self._had_error) and not self._stop and is_reddit_url(self.link):
+        logger.info(
+            f"Download ({self.id}) Reddit extractor paths exhausted; "
             "skipping generic page fallbacks to avoid unrelated embedded media."
         )
+        self.emit_finished()
+        return
 
     if (not success or self._had_error) and not self._stop and not is_twitter_url(self.link):
         if abort_after_certificate_failure():
@@ -615,6 +843,18 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
             return
         success = False
         extractor_managed = is_extractor_managed_url(self.link)
+        if not extractor_managed:
+            from downloaders.webpage import looks_like_document_page
+
+            if looks_like_document_page(self):
+                logger.info(
+                    f"Download ({self.id}) Document webpage detected. Skipping media fallbacks; "
+                    "right-click the failed row and select Retry as webpage."
+                )
+                self._had_error = True
+                self.signals.progress.emit(self.item, [(TreeColumn.STATUS, "\u274c")])
+                self.emit_finished()
+                return
         plain_last_allowed = not extractor_managed or bool(self._prefetched_title)
         plain_mp4_ok = False
         if extractor_managed:
@@ -792,6 +1032,7 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
         and self._site_403_seen
         and not self._stop
         and not is_segmented_proxy_url(self.link)
+        and not is_reddit_url(self.link)
     ):
         logger.info(f"Download ({self.id}) Checking segmented proxy countermeasure before wrapper alert.")
         segmented_ok = self._download_segmented_proxy()
@@ -803,6 +1044,31 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
             self._had_error = False
         else:
             logger.info(f"Download ({self.id}) Segmented proxy countermeasure did not find a playable stream.")
+
+    if (
+        (not success or self._had_error)
+        and not used_fallback
+        and not self._site_403_seen
+        and not self._stop
+        and not is_twitter_url(self.link)
+        and not is_reddit_url(self.link)
+        and not is_extractor_managed_url(self.link)
+    ):
+        from downloaders.webpage import save_webpage
+
+        logger.info(f"Download ({self.id}) Media methods exhausted; checking final webpage fallback.")
+        webpage_ok = save_webpage(
+            self,
+            logger,
+            prefer_rendered=True,
+            article_mode=True,
+            javascript_disabled_only=True,
+        )
+        if webpage_ok:
+            logger.info(f"Download ({self.id}) Final webpage fallback succeeded.")
+            used_fallback = True
+            success = True
+            self._had_error = False
 
     if (not success or self._had_error) and not used_fallback and self._site_403_seen and not self._stop:
         logger.info(
@@ -820,6 +1086,12 @@ def run_worker_impl(self, logger: logging.Logger, worker_logger_cls, yt_dlp_fact
 
     if success and not self._had_error:
         success = self._validate_created_media()
+
+    if success and not self._had_error:
+        success = ensure_tiktok_audio(self, logger, yt_dlp, ydl_opts)
+        if not success:
+            self._had_error = True
+            self.signals.progress.emit(self.item, [(TreeColumn.STATUS, "âŒ")])
 
     if success and not self._had_error:
         if is_youtube:

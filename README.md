@@ -13,7 +13,7 @@ yt-dlp, ffmpeg, and site-specific fallback logic behind one interface.
 
 # Quick Start Guide
 Pick any option, they all do the same thing:
-- (easiest) Just click [here](https://github.com/RazorbeamCollectibles/RazorbeamDownloader/releases/download/v1.3.0/RazorbeamDownloader.exe)
+- (easiest) Just click [here](https://github.com/RazorbeamCollectibles/RazorbeamDownloader/releases/download/v1.4.0/RazorbeamDownloader.exe)
 - Go to [Releases](https://github.com/RazorbeamCollectibles/RazorbeamDownloader/releases), scroll to the bottom, and download any of the .zip files, unzip, and click "LaunchRazorbeamDownloader.bat"
 - Click Code, Download ZIP, unzip, and click "LaunchRazorbeamDownloader.bat"
 
@@ -88,7 +88,7 @@ Razorbeam Downloader is intended to be packageable with PyInstaller or a similar
 ```powershell
 uv pip install --python python -r requirements.txt
 uv pip install --python python pyinstaller
-pyinstaller --noconsole --name RazorbeamDownloader app\app.py
+pyinstaller --noconsole --onefile --name RazorbeamDownloader --icon app\assets\razorbeam.ico --add-data "app\config.example.toml;." --add-data "app\assets;assets" app\app.py
 ```
 
 Razorbeam Downloader populates its app-data dependency folder from internet sources on first launch.

@@ -29,9 +29,12 @@ def download_worker_cls():
             "worker",
             "youtube_pipeline",
             "downloaders.gallery_dl_runner",
+            "downloaders.archive_org",
             "downloaders.hls_fallbacks",
             "downloaders.page_fallbacks",
             "downloaders.plain_mp4",
+            "downloaders.article_social",
+            "downloaders.webpage",
             "downloaders.script_fallbacks",
             "downloaders.segmented",
         ):

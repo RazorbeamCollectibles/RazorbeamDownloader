@@ -42,7 +42,7 @@ def download_lane(link: str) -> DownloadLane:
     link = normalize_mirror_url(link)
     try:
         parsed = urlparse(link or "")
-        host = parsed.netloc.lower().lstrip("www.")
+        host = parsed.netloc.lower().removeprefix("www.")
         path = parsed.path.lower()
     except Exception:
         return DownloadLane("generic", "generic:unknown")

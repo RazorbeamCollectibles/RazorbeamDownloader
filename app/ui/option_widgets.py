@@ -81,7 +81,7 @@ class CursorTooltipFilter(QtCore.QObject):
                 global_pos = watched.mapToGlobal(event.position().toPoint())
             else:
                 global_pos = QtGui.QCursor.pos()
-            self.popup.move(global_pos + QtCore.QPoint(12, 18))
+            self.popup.move(global_pos + QtCore.QPoint(22, 22))
             self.popup.adjustSize()
             if not self.popup.isVisible():
                 self.popup.show()

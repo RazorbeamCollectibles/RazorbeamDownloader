@@ -52,6 +52,18 @@ class AppBindingsMixin:
             lambda checked: self.config["general"].update({"remember_window_position": checked})
         )
         self.cb_run_on_startup.toggled.connect(self.on_run_on_startup_toggled)
+        self.cb_article_dark_mode.toggled.connect(
+            lambda checked: self.config["general"].update({"article_dark_mode": checked})
+        )
+        self.cb_article_embed_social_media.toggled.connect(
+            lambda checked: self.config["general"].update({"article_embed_social_media": checked})
+        )
+        self.cb_article_download_social_media.toggled.connect(
+            lambda checked: self.config["general"].update({"article_download_social_media": checked})
+        )
+        self.cb_suppress_article_oversize_warning.toggled.connect(
+            lambda checked: self.config["general"].update({"suppress_article_oversize_warning": checked})
+        )
         self.pb_site_blacklist.clicked.connect(self.open_site_blacklist_dialog)
         self.dd_font_size.currentIndexChanged.connect(self.on_font_size_changed)
         self.dd_filesize_format.currentIndexChanged.connect(
@@ -64,6 +76,7 @@ class AppBindingsMixin:
         self.cb_instagram_social_filename.toggled.connect(self.on_instagram_social_filename_toggled)
         self.cb_twitter_social_filename.toggled.connect(self.on_twitter_social_filename_toggled)
         self.cb_sadpanda_disable_date.toggled.connect(lambda checked: [self.config["general"].update({"sadpanda_disable_date": checked}), self.reset_last_clipboard()])
+        self.cb_archive_org_disable_date.toggled.connect(lambda checked: [self.config["general"].update({"archive_org_disable_date": checked}), self.reset_last_clipboard()])
         self.sb_filename_character_limit.editingFinished.connect(self.on_filename_character_limit_finished)
         self.sb_filename_character_limit.valueChanged.connect(self.on_filename_character_limit_value_changed)
         self.cb_4chan_filename.toggled.connect(lambda checked: [self.config["general"].update({"4chan_only_filename": checked}), self.reset_last_clipboard()])

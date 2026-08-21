@@ -31,7 +31,6 @@ from instagram import discover_profile_highlight_urls as discover_instagram_prof
 from instagram import extraction_url as instagram_extraction_url
 from instagram import is_highlight_url as is_instagram_highlight_url
 from instagram import is_profile_url as is_instagram_profile_url
-from instagram import is_reel_url as is_instagram_reel_url
 from instagram import privacy_status as instagram_privacy_status
 from output_leases import CATBOX_TRANSFERS, catbox_url_key
 from utils import TreeColumn
@@ -116,7 +115,6 @@ def fallback_gallery_dl(worker, logger, gallery_lock) -> bool:
     self = worker
     """Download images/videos via gallery-dl."""
     try:
-        import gallery_dl
         from gallery_dl import config as gdl_config, job as gdl_job
     except ImportError:
         logger.error(
@@ -290,7 +288,7 @@ def fallback_gallery_dl(worker, logger, gallery_lock) -> bool:
                 successful_files = self._convert_twitter_gif_files(successful_files)
                 count = len([path for path in successful_files if path.is_file()])
                 if count <= 0:
-                    logger.error(f"Download ({self.id}) Twitter GIF conversion did not create a downloadable file.")
+                    logger.error(f"Download ({self.id}) Twitter/X GIF conversion did not create a downloadable file.")
                     self.signals.progress.emit(self.item, [
                         (TreeColumn.STATUS, "❌"),
                     ])

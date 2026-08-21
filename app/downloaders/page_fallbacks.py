@@ -3,7 +3,8 @@ from __future__ import annotations
 import html
 import json
 import re
-import subprocess
+import secrets
+import string
 import time
 import urllib.parse
 from pathlib import Path
@@ -11,13 +12,19 @@ from urllib.parse import urlparse
 
 import yt_dlp
 
-from cancellation_runtime import run_ytdlp_download, sleep_interruptibly
-from downloaders.filename import get_unique_path, reserve_unique_output_path, sanitize_filename_core
+from cancellation_runtime import run_ytdlp_download
+from downloaders.filename import (
+    get_unique_path,
+    release_reserved_output_path,
+    reserve_unique_output_path,
+    sanitize_filename_core,
+)
 from filename_rules import apply_date_format, basic_utc_filename
 from http_client import add_browser_cookie_header, chrome_html_headers, chrome_media_headers, chrome_session, curl_requests
-from kvs import real_url as kvs_real_url
-from media_decode import decode_media_url_candidates, iter_string_values, normalize_hls_url, unpack_packed_js_blocks
-from tool_paths import installed_or_system_tool, tool_or_name
+from media_decode import decode_media_url_candidates, unpack_packed_js_blocks
+from runtime_support import apply_yt_dlp_resume_policy
+from tool_paths import installed_or_system_tool
+from url_rules import is_vidara_url
 from utils import TreeColumn
 
 
@@ -26,6 +33,130 @@ def strip_emojis(value: str) -> str:
 
 
 PLAYER_MEDIA_EXTENSIONS = ("m3u8", "mpd", "mp4", "webm", "m4v", "flv")
+SIGNED_MEDIA_HOSTS = ("d0000d.com", "playmogo.com")
+
+
+def _signed_media_endpoint(page: str) -> str | None:
+    match = re.search(r"/pass_md5/[^'\"\s)]+", str(page or ""), re.I)
+    return html.unescape(match.group(0)).replace("\\/", "/") if match else None
+
+
+def _build_signed_media_url(
+    media_prefix: str,
+    endpoint: str,
+    *,
+    nonce: str | None = None,
+    expiry_ms: int | None = None,
+) -> str:
+    prefix = str(media_prefix or "").strip()
+    if not prefix.lower().startswith(("http://", "https://")):
+        return ""
+    token = urllib.parse.unquote(str(endpoint or "").rstrip("/").rsplit("/", 1)[-1])
+    if not token:
+        return ""
+    nonce = nonce or "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(10))
+    expiry_ms = int(expiry_ms if expiry_ms is not None else time.time() * 1000)
+    separator = "&" if "?" in prefix else "?"
+    return f"{prefix}{nonce}{separator}token={urllib.parse.quote(token, safe='')}&expiry={expiry_ms}"
+
+
+def _signed_media_title(page: str, page_url: str) -> str:
+    match = re.search(r"<title>\s*(.*?)\s*</title>", str(page or ""), re.I | re.S)
+    title = html.unescape(match.group(1)).strip() if match else ""
+    title = re.sub(r"^\s*Watch\s+", "", title, flags=re.I)
+    title = re.sub(r"\s*[-|]\s*(?:DoodStream|Dood|PlayMogo).*?$", "", title, flags=re.I)
+    title = re.sub(r"\s+", " ", title).strip()
+    if not title or title.casefold() in {"doodstream", "dood", "playmogo", "video"}:
+        parts = [part for part in urlparse(page_url).path.split("/") if part]
+        title = parts[-1] if parts else "video"
+    return sanitize_filename_core(title, fallback="video")
+
+
+def _download_signed_media_host(worker, logger, session, page_url: str, page: str) -> bool:
+    endpoint = _signed_media_endpoint(page)
+    if not endpoint:
+        return False
+
+    endpoint_url = urllib.parse.urljoin(page_url, endpoint)
+    endpoint_headers = chrome_media_headers(page_url)
+    endpoint_headers["X-Requested-With"] = "XMLHttpRequest"
+    response = session.get(endpoint_url, headers=endpoint_headers, timeout=20)
+    if response.status_code != 200:
+        return False
+    media_url = _build_signed_media_url(response.text, endpoint)
+    if not media_url:
+        return False
+
+    media_headers = chrome_media_headers(page_url)
+    media_headers.update({
+        "Sec-Fetch-Dest": "video",
+        "Sec-Fetch-Mode": "no-cors",
+        "Sec-Fetch-Site": "cross-site",
+    })
+    media_response = session.get(media_url, headers=media_headers, stream=True, timeout=(15, 120))
+    output_path = None
+    temp_path = None
+    try:
+        content_type = str(media_response.headers.get("Content-Type") or "").lower()
+        if media_response.status_code not in (200, 206):
+            return False
+        if "text/html" in content_type or content_type.startswith("image/"):
+            return False
+
+        extension = ".webm" if "webm" in content_type else ".mp4"
+        title = _signed_media_title(page, page_url)
+        limit = max(25, min(180, int(worker.config.get("general", {}).get("filename_character_limit", 100))))
+        if len(title) > limit:
+            title = title[: max(1, limit - 3)].rstrip() + "..."
+        filename_core = apply_date_format(title, worker.config.get("general", {}).get("date_format", 0))
+        output_dir = Path(worker.path)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        output_path = reserve_unique_output_path(output_dir, filename_core + extension)
+        temp_path = output_path.with_name(output_path.name + f".{basic_utc_filename()}.part")
+
+        total_size = int(media_response.headers.get("Content-Length") or 0)
+        content_range = str(media_response.headers.get("Content-Range") or "")
+        range_total = re.search(r"/(\d+)$", content_range)
+        if range_total:
+            total_size = int(range_total.group(1))
+        downloaded_size = 0
+        logger.info(f"Download ({worker.id}) Redirected video host accepted. Downloading media.")
+        worker.signals.progress.emit(worker.item, [
+            (TreeColumn.STATUS, "\u23f3"),
+            (TreeColumn.PROGRESS, "0%"),
+        ])
+        with temp_path.open("wb") as output:
+            for chunk in media_response.iter_content(chunk_size=1024 * 256):
+                if worker._stop:
+                    raise InterruptedError("User cancelled download.")
+                if not chunk:
+                    continue
+                output.write(chunk)
+                downloaded_size += len(chunk)
+                percent = f"{min(100.0, downloaded_size / total_size * 100):.1f}%" if total_size else "N/A"
+                worker.signals.progress.emit(worker.item, [
+                    (TreeColumn.SIZE, worker._format_file_size(downloaded_size)),
+                    (TreeColumn.PROGRESS, percent),
+                ])
+
+        temp_path.replace(output_path)
+        worker._created_files.append(output_path)
+        worker._last_saved_path = output_path
+        worker.signals.progress.emit(worker.item, [
+            (TreeColumn.SIZE, worker._format_file_size(output_path.stat().st_size)),
+            (TreeColumn.PROGRESS, "100%"),
+            (TreeColumn.STATUS, "\u2705"),
+        ])
+        logger.info(f"Download ({worker.id}) Redirected video host download succeeded.")
+        return True
+    finally:
+        media_response.close()
+        if temp_path is not None and temp_path.exists():
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+        release_reserved_output_path(output_path)
 
 
 def _player_media_candidate_key(url: str) -> tuple[int, int, int, int]:
@@ -246,32 +377,48 @@ def download_video_host_link(worker, logger, silent_if_unavailable: bool = False
     self = worker
     """Fallback for wrapper pages that link out to the real video host."""
     try:
-        requests = curl_requests()
+        curl_requests()
     except Exception as e:
         if not silent_if_unavailable:
             logger.error(f"Download ({self.id}) curl-cffi unavailable for video host unwrap fallback: {e}")
         return False
 
     try:
-        supported_hosts = ("vidara.so", "lulustream.com", "luluvdo.com", "doodstream.com", "myvidplay.com")
-        current_host = urlparse(self.link).netloc.lower().lstrip("www.")
-        if current_host in supported_hosts:
-            if not silent_if_unavailable:
-                logger.error(f"Download ({self.id}) Video host unwrap method failed: URL is already a supported host page.")
-            return False
-
+        supported_hosts = (
+            "vidara.so",
+            "lulustream.com",
+            "luluvdo.com",
+            "doodstream.com",
+            "myvidplay.com",
+            *SIGNED_MEDIA_HOSTS,
+        )
+        current_host = urlparse(self.link).netloc.lower().removeprefix("www.")
         headers = chrome_html_headers(self.link)
         add_browser_cookie_header(headers, self.config, self.link, worker_id=self.id, purpose="video host unwrap fallback")
-
-        response = requests.get(self.link, headers=headers, impersonate="chrome", timeout=20)
+        session = chrome_session()
+        response = session.get(self.link, headers=headers, timeout=20)
         response.raise_for_status()
+        resolved_url = str(response.url)
+        resolved_host = urlparse(resolved_url).netloc.lower().removeprefix("www.")
         page = html.unescape(response.text).replace("\\/", "/")
+
+        if current_host in SIGNED_MEDIA_HOSTS or resolved_host in SIGNED_MEDIA_HOSTS:
+            if _download_signed_media_host(self, logger, session, resolved_url, page):
+                return True
+            if not silent_if_unavailable:
+                logger.error(f"Download ({self.id}) Redirected video host method failed: signed media request unavailable.")
+            return False
+
         host_links = []
-        host_pattern = r"https?://(?:www\.)?(?:vidara\.so|lulustream\.com|luluvdo\.com|doodstream\.com|myvidplay\.com)/[^\"'<> \r\n]+"
+        host_pattern = (
+            r"https?://(?:www\.)?"
+            r"(?:vidara\.so|lulustream\.com|luluvdo\.com|doodstream\.com|myvidplay\.com|d0000d\.com|playmogo\.com)"
+            r"/[^\"'<> \r\n]+"
+        )
         for match in re.finditer(host_pattern, page, re.I):
             link = html.unescape(match.group(0)).rstrip(").,;")
             parsed_link = urlparse(link)
-            link_host = parsed_link.netloc.lower().lstrip("www.")
+            link_host = parsed_link.netloc.lower().removeprefix("www.")
             if link_host in supported_hosts and link.rstrip("/") != self.link.rstrip("/"):
                 host_links.append(link)
         host_links = list(dict.fromkeys(host_links))
@@ -285,18 +432,40 @@ def download_video_host_link(worker, logger, silent_if_unavailable: bool = False
             for host_link in host_links:
                 if self._stop:
                     return False
-                logger.info(f"Download ({self.id}) Wrapper page exposed video host link. Trying host downloader.")
-                self.link = host_link
-                if is_vidara_url(host_link) and self._download_vidara_stream(silent_if_unavailable=True):
-                    return True
-                if self._download_page_mp4(silent_if_unavailable=True):
-                    return True
-                if self._download_encoded_hls(silent_if_unavailable=True):
-                    return True
-                if self._download_ajax_reversebuffer(silent_if_unavailable=True):
-                    return True
-                if self._download_kvs_obfuscated(silent_if_unavailable=True):
-                    return True
+                try:
+                    logger.info(f"Download ({self.id}) Wrapper page exposed video host link. Trying host downloader.")
+                    self.link = host_link
+                    host_headers = chrome_html_headers(original_link)
+                    host_response = session.get(host_link, headers=host_headers, timeout=20)
+                    host_response.raise_for_status()
+                    resolved_host_url = str(host_response.url)
+                    resolved_host_name = urlparse(resolved_host_url).netloc.lower().removeprefix("www.")
+                    if resolved_host_name in SIGNED_MEDIA_HOSTS and _download_signed_media_host(
+                        self,
+                        logger,
+                        session,
+                        resolved_host_url,
+                        html.unescape(host_response.text).replace("\\/", "/"),
+                    ):
+                        return True
+                    if is_vidara_url(host_link) and self._download_vidara_stream(silent_if_unavailable=True):
+                        return True
+                    if self._download_page_mp4(silent_if_unavailable=True):
+                        return True
+                    if self._download_encoded_hls(silent_if_unavailable=True):
+                        return True
+                    if self._download_ajax_reversebuffer(silent_if_unavailable=True):
+                        return True
+                    if self._download_kvs_obfuscated(silent_if_unavailable=True):
+                        return True
+                except Exception as candidate_error:
+                    if self._stop:
+                        return False
+                    self._note_403(candidate_error)
+                    logger.info(
+                        f"Download ({self.id}) Video host candidate failed; trying the next candidate: "
+                        f"{candidate_error!r}"
+                    )
         finally:
             self.link = original_link
 
@@ -393,7 +562,7 @@ def download_vidara_stream(worker, logger, worker_logger_cls, silent_if_unavaila
             "Referer": embed_url,
             "Origin": "https://vidara.so",
         }
-        ydl_opts = {
+        ydl_opts = apply_yt_dlp_resume_policy({
             "outtmpl": {"default": outtmpl},
             "logger": worker_logger_cls(self.signals, self.item, self.id, self),
             "progress_hooks": [self.progress_hook],
@@ -401,8 +570,7 @@ def download_vidara_stream(worker, logger, worker_logger_cls, silent_if_unavaila
             "quiet": True,
             "warn_when_outdated": False,
             "http_headers": ydl_headers,
-            "overwrites": True,
-        }
+        })
         ffmpeg_exe = installed_or_system_tool("ffmpeg")
         if ffmpeg_exe:
             ydl_opts["ffmpeg_location"] = ffmpeg_exe
@@ -500,7 +668,7 @@ def download_dplayer_artplayer_sources(worker, logger, worker_logger_cls, silent
             "User-Agent": headers["User-Agent"],
             "Referer": self.link,
         }
-        ydl_opts = {
+        ydl_opts = apply_yt_dlp_resume_policy({
             "outtmpl": {"default": outtmpl},
             "logger": worker_logger_cls(self.signals, self.item, self.id, self),
             "progress_hooks": [self.progress_hook],
@@ -508,8 +676,7 @@ def download_dplayer_artplayer_sources(worker, logger, worker_logger_cls, silent
             "quiet": True,
             "warn_when_outdated": False,
             "http_headers": ydl_headers,
-            "overwrites": True,
-        }
+        })
         ffmpeg_exe = installed_or_system_tool("ffmpeg")
         if ffmpeg_exe:
             ydl_opts["ffmpeg_location"] = ffmpeg_exe
@@ -632,7 +799,7 @@ def download_jwplayer_sources(worker, logger, silent_if_unavailable: bool = Fals
             "User-Agent": headers["User-Agent"],
             "Referer": self.link,
         }
-        ydl_opts = {
+        ydl_opts = apply_yt_dlp_resume_policy({
             "outtmpl": {"default": outtmpl},
             "logger": worker_logger_cls(self.signals, self.item, self.id, self),
             "progress_hooks": [self.progress_hook],
@@ -640,8 +807,7 @@ def download_jwplayer_sources(worker, logger, silent_if_unavailable: bool = Fals
             "quiet": True,
             "warn_when_outdated": False,
             "http_headers": ydl_headers,
-            "overwrites": True,
-        }
+        })
         ffmpeg_exe = installed_or_system_tool("ffmpeg")
         if ffmpeg_exe:
             ydl_opts["ffmpeg_location"] = ffmpeg_exe

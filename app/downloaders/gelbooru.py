@@ -22,7 +22,7 @@ _ALT_BOORU_PATTERN = re.escape(_ALT_BOORU_HOST)
 
 
 def _site_label(link: str) -> str:
-    return "Booru" if urlparse(link).netloc.lower().lstrip("www.") == _ALT_BOORU_HOST else "Gelbooru"
+    return "Booru" if urlparse(link).netloc.lower().removeprefix("www.") == _ALT_BOORU_HOST else "Gelbooru"
 
 
 def _original_media_urls(page: str) -> list[str]:
@@ -139,7 +139,8 @@ def download_gelbooru_list(worker, logger) -> bool:
         site_root = f"{parsed.scheme}://{parsed.netloc}"
         site_label = _site_label(original_link)
         completed = 0
-        total_expected = None
+        failed = 0
+        old_had_error = getattr(self, "_had_error", False)
         self.signals.progress.emit(self.item, [(TreeColumn.TITLE, original_link)])
         logger.info(f"Download ({self.id}) Booru batch detected: Sleeping {self.sleep_seconds:g} second{'s' if self.sleep_seconds != 1 else ''} between each download.")
         logger.info(f"Download ({self.id}) {site_label} API unavailable; using direct page fallback for {len(ids)} visible post(s).")
@@ -159,6 +160,8 @@ def download_gelbooru_list(worker, logger) -> bool:
                 if self._download_gelbooru_post():
                     completed += 1
                     self.signals.progress.emit(self.item, [(TreeColumn.TITLE, original_link)])
+                else:
+                    failed += 1
         finally:
             self._gelbooru_batch_component_mode = False
             self.link = original_link
@@ -167,9 +170,15 @@ def download_gelbooru_list(worker, logger) -> bool:
             logger.info(f"Download ({self.id}) stopped.")
             return False
         if completed > 0:
+            self._had_error = old_had_error
             self.signals.progress.emit(self.item, [
                 (TreeColumn.STATUS, "\u2705"),
             ])
+            if failed:
+                logger.info(
+                    f"Download ({self.id}) {site_label} direct page fallback finished with "
+                    f"{completed}/{len(ids)} visible post(s); {failed} unavailable source link(s)."
+                )
         return completed > 0
     except Exception as e:
         if self._stop:

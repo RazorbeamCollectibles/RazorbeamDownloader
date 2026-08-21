@@ -465,41 +465,40 @@ class DepWorker(QThread):
         return PY_DEPS_ROOT / f"{prefix}-{time.strftime('%Y%m%d-%H%M%S')}"
 
     def _download(self):
-        response = requests.get(self.url, stream=True)
-        response.raise_for_status()
-
-        total_size = int(response.headers.get("content-length", 0))
-        block_size = 8192
-        downloaded = 0
-        last_logged_pct = -5
-        last_logged_mb = -5
-
         display_name = os.path.basename(self.filename)
         temp_filename = self.filename + ".part"
+        with requests.get(self.url, stream=True, timeout=(15, 60)) as response:
+            response.raise_for_status()
 
-        with open(temp_filename, "wb") as f:
-            for chunk in response.iter_content(chunk_size=block_size):
-                if not chunk:
-                    continue
-                f.write(chunk)
-                downloaded += len(chunk)
+            total_size = int(response.headers.get("content-length", 0))
+            block_size = 8192
+            downloaded = 0
+            last_logged_pct = -5
+            last_logged_mb = -5
 
-                if total_size > 0:
-                    percentage = int((downloaded / total_size) * 100)
-                    should_log = percentage == 100 or percentage >= last_logged_pct + 5
-                    if should_log:
-                        last_logged_pct = (percentage // 5) * 5
+            with open(temp_filename, "wb") as f:
+                for chunk in response.iter_content(chunk_size=block_size):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    downloaded += len(chunk)
+
+                    if total_size > 0:
+                        percentage = int((downloaded / total_size) * 100)
+                        should_log = percentage == 100 or percentage >= last_logged_pct + 5
+                        if should_log:
+                            last_logged_pct = (percentage // 5) * 5
+                            dl_mb = downloaded / (1024 * 1024)
+                            tot_mb = total_size / (1024 * 1024)
+                            status = f"Downloading dependency: ({display_name}) {dl_mb:.2f} / {tot_mb:.2f} MB {percentage}%"
+                            self.progress.emit(status)
+                    else:
                         dl_mb = downloaded / (1024 * 1024)
-                        tot_mb = total_size / (1024 * 1024)
-                        status = f"Downloading dependency: ({display_name}) {dl_mb:.2f} / {tot_mb:.2f} MB {percentage}%"
-                        self.progress.emit(status)
-                else:
-                    dl_mb = downloaded / (1024 * 1024)
-                    current_mb = int(dl_mb)
-                    if current_mb >= last_logged_mb + 5:
-                        last_logged_mb = current_mb
-                        status = f"Downloading dependency: ({display_name}) {dl_mb:.2f} MB"
-                        self.progress.emit(status)
+                        current_mb = int(dl_mb)
+                        if current_mb >= last_logged_mb + 5:
+                            last_logged_mb = current_mb
+                            status = f"Downloading dependency: ({display_name}) {dl_mb:.2f} MB"
+                            self.progress.emit(status)
 
         if self.url.endswith(".zip"):
             try:

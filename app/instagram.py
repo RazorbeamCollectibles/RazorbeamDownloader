@@ -8,7 +8,7 @@ from urllib.parse import quote, urlparse, urlunparse
 def extraction_url(link: str) -> str:
     try:
         parsed = urlparse(link)
-        host = parsed.netloc.lower().lstrip("www.")
+        host = parsed.netloc.lower().removeprefix("www.")
         if host != "instagram.com":
             return link
         path = re.sub(r"^/reels/", "/reel/", parsed.path, flags=re.I)
@@ -20,7 +20,7 @@ def extraction_url(link: str) -> str:
 def is_reel_url(link: str) -> bool:
     try:
         parsed = urlparse(extraction_url(link))
-        return parsed.netloc.lower().lstrip("www.") == "instagram.com" and parsed.path.lower().startswith("/reel/")
+        return parsed.netloc.lower().removeprefix("www.") == "instagram.com" and parsed.path.lower().startswith("/reel/")
     except Exception:
         return False
 
@@ -28,7 +28,7 @@ def is_reel_url(link: str) -> bool:
 def is_post_url(link: str) -> bool:
     try:
         parsed = urlparse(extraction_url(link))
-        if parsed.netloc.lower().lstrip("www.") != "instagram.com":
+        if parsed.netloc.lower().removeprefix("www.") != "instagram.com":
             return False
         return parsed.path.lower().startswith(("/p/", "/reel/", "/tv/"))
     except Exception:
@@ -38,7 +38,7 @@ def is_post_url(link: str) -> bool:
 def is_highlight_url(link: str) -> bool:
     try:
         parsed = urlparse(extraction_url(link))
-        return parsed.netloc.lower().lstrip("www.") == "instagram.com" and parsed.path.lower().startswith("/stories/highlights/")
+        return parsed.netloc.lower().removeprefix("www.") == "instagram.com" and parsed.path.lower().startswith("/stories/highlights/")
     except Exception:
         return False
 
@@ -46,7 +46,7 @@ def is_highlight_url(link: str) -> bool:
 def is_profile_url(link: str) -> bool:
     try:
         parsed = urlparse(extraction_url(link))
-        if parsed.netloc.lower().lstrip("www.") != "instagram.com":
+        if parsed.netloc.lower().removeprefix("www.") != "instagram.com":
             return False
         parts = [part for part in parsed.path.strip("/").split("/") if part]
         if len(parts) != 1:

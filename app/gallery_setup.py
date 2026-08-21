@@ -7,7 +7,7 @@ from booru import is_booru_url
 from exhentai_passport import sync_exhentai_passport_cookie_file
 from fourchan import is_thread_url as is_4chan_thread_url
 from runtime_support import stored_cookie_file
-from url_rules import is_ehentai_url, is_twitter_url
+from url_rules import is_ehentai_url, is_reddit_url, is_twitter_url
 
 
 logger = logging.getLogger(__name__)
@@ -37,7 +37,7 @@ def site_flags(link: str) -> GallerySiteFlags:
         is_coomer="coomer." in link_lower,
         is_imgur=is_imgur,
         is_imgur_album=is_imgur and urlparse(link).path.lower().startswith("/a/"),
-        is_reddit="i.redd.it" in link_lower or "preview.redd.it" in link_lower,
+        is_reddit=is_reddit_url(link),
         is_instagram="instagram.com" in link_lower,
         is_twitter=is_twitter_url(link),
         is_redgifs="redgifs.com" in link_lower,
@@ -101,7 +101,7 @@ def configure_sleep(gdl_config, flags: GallerySiteFlags, sleep_seconds: float, w
         gdl_config.set(("extractor", "exhentai"), "sleep-extractor", sleep_seconds)
         gdl_config.set(("extractor", "exhentai"), "retries", 6)
         gdl_config.set(("extractor", "exhentai"), "original", True)
-        logger.info(f"Download ({worker_id}) E-Hentai gallery detected: Sleeping {sleep_seconds:g} second{suffix} between each download.")
+        logger.info(f"Download ({worker_id}) SadPanda gallery detected: Sleep timer locked to {sleep_seconds:g} second{suffix} by site timeout policy.")
     elif flags.is_imgur_album:
         gdl_config.set(("extractor", "imgur"), "sleep", sleep_seconds)
         logger.info(f"Download ({worker_id}) Imgur album detected: Sleeping {sleep_seconds:g} second{suffix} between each download.")
@@ -208,6 +208,22 @@ def filename_template(config: dict, flags: GallerySiteFlags) -> str:
                 date_suffix = ""
         elif flags.is_imgur:
             name_tpl = "{filename}"
+            date_format = general.get("date_format", 0)
+            today = datetime.date.today().strftime("%Y-%m-%d")
+            date_prefix = f"{today} - " if date_format == 1 else ""
+            date_suffix = f" - {today}" if date_format == 0 else ""
+        elif flags.is_reddit:
+            fn_format = general.get("filename_format", 0)
+            title_tpl = "{title|content|subreddit|reddit}"
+            file_tpl = "{filename|id}"
+            if fn_format == 0:
+                name_tpl = file_tpl
+            elif fn_format == 1:
+                name_tpl = title_tpl
+            elif fn_format == 2:
+                name_tpl = f"{file_tpl} - {title_tpl}"
+            else:
+                name_tpl = f"{title_tpl} - {file_tpl}"
             date_format = general.get("date_format", 0)
             today = datetime.date.today().strftime("%Y-%m-%d")
             date_prefix = f"{today} - " if date_format == 1 else ""

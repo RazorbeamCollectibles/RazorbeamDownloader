@@ -3,10 +3,12 @@ from __future__ import annotations
 import logging
 import os
 import re
+from pathlib import Path
 
 from PySide6 import QtCore, QtWidgets
 
 from app_workers import dependency_worker_cls, download_worker_cls
+from app_ui_builder import DownloadTreeItem
 from color_theme import (
     apply_application_theme,
     halted_progress_bar_stylesheet,
@@ -16,6 +18,7 @@ from color_theme import (
     ui_color,
 )
 from download_scheduler import can_start as scheduler_can_start
+from downloaders.filename import format_file_size
 from ui.option_widgets import CursorTooltipFilter
 from utils import ItemRoles, TreeColumn, saved_file_identity
 
@@ -47,6 +50,10 @@ class AppRuntimeMixin:
         self.saved_file_reconcile_timer.setInterval(1500)
         self.saved_file_reconcile_timer.timeout.connect(self.reconcile_saved_file_statuses)
         self.saved_file_reconcile_timer.start()
+        self.work_heartbeat_timer = QtCore.QTimer(self)
+        self.work_heartbeat_timer.setInterval(10000)
+        self.work_heartbeat_timer.timeout.connect(self.report_active_work_heartbeats)
+        self.work_heartbeat_timer.start()
         if (
             self.config["general"].get("extract_clipboard_urls", False)
             and self.cb_autostart.isChecked()
@@ -54,6 +61,24 @@ class AppRuntimeMixin:
             QtCore.QTimer.singleShot(0, self.process_clipboard_change)
         QtCore.QTimer.singleShot(100, self.reconcile_startup_shortcut_after_first_paint)
         QtCore.QTimer.singleShot(150, lambda: self.start_dependency_worker(update_ytdlp=False))
+
+    def report_active_work_heartbeats(self):
+        for worker_id, worker in list(self.workers.items()):
+            if not getattr(worker, "_stop", False):
+                logger.info(f"Download ({worker_id}) Still working...")
+
+        queued_count = len(self.to_dl)
+        if queued_count:
+            logger.info(
+                f"{queued_count} download(s) queued; waiting for an available download lane."
+            )
+
+        try:
+            dependency_working = bool(self.dep_worker and self.dep_worker.isRunning())
+        except RuntimeError:
+            dependency_working = False
+        if dependency_working:
+            logger.info("Dependency check or update still working...")
 
     def create_download_worker(self, item, config, link, path, preset):
         return download_worker_cls()(item, config, link, path, preset)
@@ -64,7 +89,69 @@ class AppRuntimeMixin:
         worker.signals.finished.connect(self.on_worker_finished)
         worker.signals.progress.connect(self.on_dl_progress)
         worker.signals.cookies_required.connect(self.handle_cookies_required)
+        worker.signals.article_media_requested.connect(self.queue_article_media_downloads)
+        worker.signals.article_media_saved.connect(self.report_saved_article_media)
+        worker.signals.article_oversize.connect(self.show_article_oversize_warning)
         worker._rb_signals_connected = True
+
+    def report_saved_article_media(self, entries):
+        for entry in entries or []:
+            url = str(entry.get("url") or "").strip()
+            path = Path(str(entry.get("path") or ""))
+            if not url or not path.is_file():
+                continue
+            item = DownloadTreeItem(self.tw, [url, format_file_size(path.stat().st_size, self.config.get("general", {}).get("filesize_format", "binary")), "", "\u2705", "-"])
+            bar = QtWidgets.QProgressBar()
+            bar.setRange(0, 100)
+            bar.setValue(100)
+            bar.setTextVisible(False)
+            bar.setStyleSheet(progress_bar_stylesheet())
+            self.tw.setItemWidget(item, TreeColumn.PROGRESS, bar)
+            for column in range(self.tw.columnCount()):
+                item.setTextAlignment(column, QtCore.Qt.AlignmentFlag.AlignCenter)
+            item.setData(0, ItemRoles.LinkRole, url)
+            item.setData(0, ItemRoles.PathRole, str(path.parent))
+            item.setData(0, ItemRoles.SavedFilesRole, [str(path)])
+            item.setData(0, ItemRoles.SavedFileIdentitiesRole, {str(path): saved_file_identity(path)})
+
+    def queue_article_media_downloads(self, urls, output_path):
+        urls = [str(url).strip() for url in (urls or []) if str(url).strip()]
+        if not urls:
+            return
+        original_links = self.te_link.toPlainText()
+        original_path = self.le_path.text()
+        blocker = QtCore.QSignalBlocker(self.te_link)
+        queued_count = 0
+        try:
+            self.te_link.setPlainText("\n".join(urls))
+            self.le_path.setText(str(output_path or original_path))
+            queued_count = self.button_add()
+        finally:
+            self.te_link.setPlainText(original_links)
+            self.le_path.setText(original_path)
+            del blocker
+        if queued_count and self.dependencies_ready:
+            self.schedule_pending_downloads()
+
+    def show_article_oversize_warning(self, output_path, size_bytes):
+        if self.config.get("general", {}).get("suppress_article_oversize_warning", False):
+            return
+        size_mode = self.config.get("general", {}).get("filesize_format", "binary")
+        dialog = QtWidgets.QMessageBox(self)
+        dialog.setWindowTitle("Large article archive")
+        dialog.setIcon(QtWidgets.QMessageBox.Icon.Warning)
+        dialog.setText("This offline article archive will exceed 50 MB.")
+        dialog.setInformativeText(
+            f"{Path(output_path).name}\nEstimated size: {format_file_size(size_bytes, size_mode)}"
+        )
+        suppress = QtWidgets.QCheckBox("Suppress oversize warning")
+        dialog.setCheckBox(suppress)
+        dialog.setStandardButtons(QtWidgets.QMessageBox.StandardButton.Ok)
+        dialog.exec()
+        if suppress.isChecked():
+            self.cb_suppress_article_oversize_warning.setChecked(True)
+            self.config["general"]["suppress_article_oversize_warning"] = True
+            self.save_config()
 
     def active_worker_links(self):
         links = []
@@ -120,7 +207,7 @@ class AppRuntimeMixin:
 
     def install_cursor_tooltip(self, widget, text):
         widget.setToolTip("")
-        if isinstance(widget, (QtWidgets.QLabel, QtWidgets.QCheckBox, QtWidgets.QComboBox, QtWidgets.QPushButton)):
+        if isinstance(widget, (QtWidgets.QLabel, QtWidgets.QCheckBox, QtWidgets.QComboBox)):
             existing_style = widget.styleSheet().strip()
             dotted_style = f"border-bottom: 1px dotted {ui_color('border')}; padding-bottom: 1px;"
             if "border-bottom" not in existing_style:
@@ -136,6 +223,8 @@ class AppRuntimeMixin:
 
     def apply_color_theme(self):
         apply_application_theme()
+        if hasattr(self, "update_bottom_action_button_sizes"):
+            self.update_bottom_action_button_sizes()
         for widget in self.findChildren(QtWidgets.QWidget):
             apply_theme = getattr(widget, "apply_theme", None)
             if callable(apply_theme):
@@ -174,7 +263,7 @@ class AppRuntimeMixin:
     def eventFilter(self, watched, event):
         if watched is self.tabs.tabBar() and event.type() == QtCore.QEvent.Type.MouseButtonPress:
             if not self.isMaximized() and not self.isFullScreen():
-                self._tab_switch_geometry = (self.pos(), self.size())
+                self._tab_switch_geometry = QtCore.QRect(self.geometry())
                 self.setMinimumSize(self.size())
                 self.setMaximumSize(self.size())
                 self._tab_switch_size_locked = True
@@ -343,13 +432,13 @@ class AppRuntimeMixin:
 
     def update_tab_action_buttons(self, index=None):
         if self._tab_switch_geometry:
-            old_pos, old_size = self._tab_switch_geometry
+            old_geometry = QtCore.QRect(self._tab_switch_geometry)
         else:
-            old_size = self.size()
-            old_pos = self.pos()
+            old_geometry = QtCore.QRect(self.geometry())
         current_tab = self.tabs.tabText(self.tabs.currentIndex())
         show_download_actions = current_tab == "Downloads"
         show_log_actions = current_tab == "Log"
+        show_options_actions = current_tab == "Options"
 
         def set_action_visible(button, visible):
             button.setVisible(visible)
@@ -362,15 +451,16 @@ class AppRuntimeMixin:
         set_action_visible(self.pb_download, show_download_actions)
         set_action_visible(self.pb_print_log, show_log_actions)
         set_action_visible(self.pb_copy_log, show_log_actions)
+        set_action_visible(self.pb_toggle_all_options, show_options_actions)
         self.horizontalLayout_2.invalidate()
-        self.setMinimumSize(0, 0)
+        if not self._tab_switch_size_locked:
+            self.setMinimumSize(0, 0)
 
         def restore_tab_switch_geometry():
             if self.isMaximized() or self.isFullScreen():
                 return
-            if self.size() != old_size:
-                self.resize(old_size)
-                self.move(old_pos)
+            if self.geometry() != old_geometry:
+                self.setGeometry(old_geometry)
             if self._tab_switch_size_locked:
                 self.setMinimumSize(0, 0)
                 self.setMaximumSize(16777215, 16777215)

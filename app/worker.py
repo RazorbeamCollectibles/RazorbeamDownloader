@@ -1,30 +1,33 @@
 import logging
-import os
 import re
 import sys
 import time
 import threading
 import html
+import json
 import subprocess
+import urllib.parse
 from pathlib import Path
 
 from PySide6 import QtCore, QtWidgets
 from cancellation_runtime import sleep_interruptibly
 from direct_media import direct_4chan_title
+from downloaders.archive_org import download_archive_selection
 from downloaders.direct import direct_download
 from downloaders.fourchan_archive import download_archive_thread
 from downloaders.gelbooru import download_gelbooru_list, download_gelbooru_post
 from downloaders.gallery_dl_runner import fallback_gallery_dl
 from downloaders.segmented import download_segmented_site
 from downloaders.segmented_proxy import download_segmented_proxy
+from downloaders.twitter_mirror import fetch_twitter_mirror_media
 from downloaders.video_preview import fix_black_first_frame
 from downloaders.youtube_thumbnail import apply_youtube_generated_thumbnail, dearrow_thumbnail_timestamp, embed_thumbnail_image, extract_thumbnail_frame, final_video_candidate, is_playable_video_file, probe_video_duration
-from http_client import chrome_html_headers, curl_requests
+from http_client import add_browser_cookie_header, chrome_html_headers, curl_requests
 from output_leases import catbox_display_name, catbox_url_key
 from process_tracker import ProcessTracker
 from runtime_support import looks_like_certificate_failure, looks_like_http_403
 from tool_paths import tool_or_name
-from url_rules import is_twitter_url, normalize_mirror_url
+from url_rules import is_reddit_media_wrapper_url, is_twitter_url, normalize_mirror_url, terminal_source_failure, unwrap_reddit_media_url
 from utils import ItemRoles, TreeColumn, ensure_python_deps_path
 from youtube_pipeline import maybe_log_sponsorblock_processing, resolve_batch_display_title
 from worker_run import run_worker_impl
@@ -54,6 +57,9 @@ class WorkerSignals(QtCore.QObject):
     progress = QtCore.Signal(object, list)
     finished = QtCore.Signal(int)
     cookies_required = QtCore.Signal(object, str, str)
+    article_media_requested = QtCore.Signal(object, str)
+    article_media_saved = QtCore.Signal(object)
+    article_oversize = QtCore.Signal(str, object)
 
 
 class MyLogger:
@@ -72,6 +78,10 @@ class MyLogger:
     def warning(self, msg):
         clean = ANSI_ESCAPE.sub('', msg)
         lower = clean.lower()
+        terminal_reason = terminal_source_failure(clean)
+        if terminal_reason:
+            self.worker._record_terminal_source_failure(terminal_reason, clean)
+            return
         if looks_like_certificate_failure(clean):
             self.worker._certificate_failure_seen = True
         if (
@@ -92,6 +102,12 @@ class MyLogger:
     def error(self, msg):
         clean = ANSI_ESCAPE.sub('', msg)
         lower = clean.lower()
+        terminal_reason = terminal_source_failure(clean)
+        if terminal_reason:
+            self.worker._record_terminal_source_failure(terminal_reason, clean)
+            return
+        if is_twitter_url(self.worker.link) and ("too many requests" in lower or "http error 429" in lower):
+            self.worker._twitter_rate_limited = True
         if "winerror 32" in lower and ".part" in lower and is_twitter_url(self.worker.link):
             paths = []
             for path_text in re.findall(r"'([^']+)'", clean):
@@ -149,6 +165,9 @@ class MyLogger:
         elif "No video could be found" in clean or "no video" in lower or "not a video" in lower:
             logger.info(f"Download ({self.id}) No video found — will attempt image fallback")
             self.worker._no_video_found = True
+        elif self.worker._native_playlist_seen and self.worker._created_files:
+            self.worker._had_error = True
+            self.signals.progress.emit(self.item, [(TreeColumn.STATUS, "⏳")])
         else:
             logger.error(f"Download ({self.id}) {clean}")
             self.worker._had_error = True
@@ -159,6 +178,7 @@ class DownloadWorker(QtCore.QRunnable):
     def __init__(self, item, config, link, path, preset):
         super().__init__()
         self.item: QtWidgets.QTreeWidgetItem = item
+        self.source_link = link
         self.link = normalize_mirror_url(link)
         self.path = path
         self.preset = preset
@@ -172,9 +192,12 @@ class DownloadWorker(QtCore.QRunnable):
         self._created_files: list[Path] = []
         self._display_title_override: str | None = None
         self._prefetched_title: str | None = None
+        self._source_metadata: dict | None = None
         self._youtube_batch_title: str | None = None
         self._site_403_seen = False
         self._certificate_failure_seen = False
+        self._terminal_source_failure: str | None = None
+        self._terminal_source_detail_logged = False
         self._process_tracker = ProcessTracker()
         self._response_lock = threading.Lock()
         self._active_response = None
@@ -184,6 +207,9 @@ class DownloadWorker(QtCore.QRunnable):
         self._logged_batch_component_paths = set()
         self._logged_postprocessor_starts = set()
         self._logged_sponsorblock_ids = set()
+        self._native_playlist_seen = False
+        self._native_playlist_recovery_logged = False
+        self._twitter_rate_limited = False
         self._gelbooru_batch_component_mode = False
         self._completion_logged = False
         self._preview_frame_checked = False
@@ -198,12 +224,23 @@ class DownloadWorker(QtCore.QRunnable):
         self._file_exists_logged = False
         self._cookie_retry_allowed = bool(self.item.data(0, ItemRoles.CookieRetryAllowedRole))
         self._cookie_prompted = bool(self.item.data(0, ItemRoles.CookiePromptedRole))
+        self._webpage_retry = bool(self.item.data(0, ItemRoles.WebpageRetryRole))
         self.sleep_seconds = float(self.item.data(0, ItemRoles.SleepSecondsRole) or self._default_sleep_seconds())
         self.signals = WorkerSignals()
         self.setAutoDelete(True)
 
     def _default_sleep_seconds(self) -> float:
         return float(self.config["general"].get("default_sleep_seconds", 1.25) or 0.0)
+
+    def _record_terminal_source_failure(self, reason: str, detail: str) -> None:
+        self._terminal_source_failure = self._terminal_source_failure or reason
+        self._had_error = True
+        if self._terminal_source_detail_logged:
+            return
+        self._terminal_source_detail_logged = True
+        logger.debug(f"RBD_VERBOSE_DETAIL Download ({self.id}) terminal source failure: {detail}")
+        logger.error(f"Download ({self.id}) {self._terminal_source_failure}")
+        self.signals.progress.emit(self.item, [(TreeColumn.STATUS, "\u274c")])
 
     def _filesize_format(self) -> str:
         return self.config.get("general", {}).get("filesize_format", "binary")
@@ -280,6 +317,19 @@ class DownloadWorker(QtCore.QRunnable):
             except Exception:
                 continue
             self._partial_files.discard(path)
+
+    def _track_ytdlp_partial_files(self, progress: dict) -> None:
+        info_dict = progress.get("info_dict") or {}
+        for candidate in (
+            progress.get("tmpfilename"),
+            progress.get("filename"),
+            info_dict.get("tmpfilename"),
+        ):
+            if not candidate:
+                continue
+            path = Path(candidate)
+            if path.name.lower().endswith((".part", ".ytdl")):
+                self._track_partial_file(path)
 
     def set_sleep_seconds(self, seconds: float):
         self.sleep_seconds = max(0.0, float(seconds))
@@ -404,6 +454,115 @@ class DownloadWorker(QtCore.QRunnable):
         except Exception:
             return
 
+    def _try_prefetch_reddit_media_metadata(self) -> dict | None:
+        if self._source_metadata:
+            return self._source_metadata
+        if not is_reddit_media_wrapper_url(self.source_link):
+            return None
+
+        media_url = unwrap_reddit_media_url(self.source_link) or self.link
+        parsed_media = urllib.parse.urlparse(media_url)
+        media_id = next(
+            (
+                part
+                for part in parsed_media.path.split("/")
+                if part and not part.lower().endswith(".m3u8")
+            ),
+            "",
+        )
+        if not media_id:
+            return None
+
+        probes = [
+            f"https://www.reddit.com/api/info.json?url={urllib.parse.quote(media_url, safe='')}",
+            f"https://www.reddit.com/api/info.json?url={urllib.parse.quote(f'https://v.redd.it/{media_id}', safe='')}",
+            f"https://www.reddit.com/search.json?q={urllib.parse.quote(media_id)}&restrict_sr=off&type=link&limit=5",
+        ]
+        requests = curl_requests()
+        session = requests.Session(impersonate="chrome")
+
+        def accept_metadata(data: dict) -> dict | None:
+            title = str(data.get("title") or "").strip()
+            if not title:
+                return None
+            permalink = str(data.get("permalink") or "")
+            metadata = {
+                "title": html.unescape(title),
+                "id": media_id,
+                "webpage_url": f"https://www.reddit.com{permalink}" if permalink.startswith("/") else permalink,
+            }
+            self._source_metadata = metadata
+            self._display_title_override = metadata["title"]
+            logger.info(f"Download ({self.id}) Reddit media metadata found: {metadata['title']}")
+            return metadata
+
+        for probe in probes:
+            try:
+                headers = chrome_html_headers("https://www.reddit.com/")
+                headers["Accept"] = "application/json,text/plain,*/*"
+                add_browser_cookie_header(headers, self.config, probe, worker_id=self.id, purpose="Reddit metadata lookup")
+                response = session.get(probe, headers=headers, timeout=8)
+                if response.status_code >= 400:
+                    raise RuntimeError(f"HTTP {response.status_code}")
+                payload = response.json() if hasattr(response, "json") else json.loads(response.text or "{}")
+                children = (((payload or {}).get("data") or {}).get("children") or [])
+                for child in children:
+                    data = (child or {}).get("data") or {}
+                    if metadata := accept_metadata(data):
+                        return metadata
+            except Exception as exc:
+                logger.debug(f"Download ({self.id}) Reddit media metadata probe failed: {exc!r}")
+
+        search_url = f"https://old.reddit.com/search?q={urllib.parse.quote(media_id)}&restrict_sr=&sort=relevance&t=all"
+        try:
+            headers = chrome_html_headers("https://old.reddit.com/")
+            add_browser_cookie_header(headers, self.config, search_url, worker_id=self.id, purpose="Reddit metadata lookup")
+            response = session.get(search_url, headers=headers, timeout=8)
+            if response.status_code < 400:
+                page = response.text or ""
+                title_match = re.search(
+                    r'<a[^>]+class="[^"]*\bsearch-title\b[^"]*"[^>]*href="(?P<href>[^"]+)"[^>]*>(?P<title>.*?)</a>',
+                    page,
+                    re.I | re.S,
+                )
+                if title_match:
+                    metadata = {
+                        "title": re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", title_match.group("title")))).strip(),
+                        "id": media_id,
+                        "webpage_url": html.unescape(title_match.group("href")),
+                    }
+                    if metadata["title"]:
+                        self._source_metadata = metadata
+                        self._display_title_override = metadata["title"]
+                        logger.info(f"Download ({self.id}) Reddit media metadata found: {metadata['title']}")
+                        return metadata
+        except Exception as exc:
+            logger.debug(f"Download ({self.id}) Reddit media metadata HTML probe failed: {exc!r}")
+
+        wrapper_query = urllib.parse.parse_qs(urllib.parse.urlparse(self.source_link).query)
+        subreddit = (wrapper_query.get("utm_name") or [""])[0].strip()
+        if subreddit:
+            metadata = {
+                "title": subreddit,
+                "id": media_id,
+                "webpage_url": self.source_link,
+            }
+            self._source_metadata = metadata
+            logger.info(
+                f"Download ({self.id}) Reddit post title not exposed by media wrapper; "
+                f"using subreddit metadata: {subreddit}"
+            )
+            return metadata
+
+        logger.info(f"Download ({self.id}) Reddit post title not exposed by media wrapper; using media identifier.")
+        metadata = {
+            "title": "Reddit media",
+            "id": media_id,
+            "webpage_url": self.source_link,
+        }
+        self._source_metadata = metadata
+        return metadata
+
     def _maybe_log_download_percent(self, d: dict, percent_text: str) -> None:
         key = d.get("filename") or (d.get("info_dict") or {}).get("id") or self.link
         if key != self._last_progress_log_key:
@@ -474,6 +633,7 @@ class DownloadWorker(QtCore.QRunnable):
             raise yt_dlp.utils.DownloadCancelled("User cancelled download.")
 
         if d['status'] == 'downloading':
+            self._track_ytdlp_partial_files(d)
             percent = d.get('_percent_str', 'N/A').strip()
             info_dict = d.get('info_dict') or {}
 
@@ -497,6 +657,7 @@ class DownloadWorker(QtCore.QRunnable):
                 or info_dict.get("__last_playlist_index")
             )
             if playlist_index:
+                self._native_playlist_seen = True
                 batch_title = resolve_batch_display_title(self.link, info_dict, self._youtube_batch_title)
                 if batch_title:
                     self._youtube_batch_title = batch_title
@@ -552,7 +713,8 @@ class DownloadWorker(QtCore.QRunnable):
     def _should_sleep_after_native_component(self, info_dict: dict) -> bool:
         if self._stop:
             return False
-        if "redgifs.com/users/" not in (self.link or "").lower():
+        link_lower = (self.link or "").lower()
+        if "youtu" in link_lower:
             return False
         playlist_index = info_dict.get("playlist_index")
         if not playlist_index:
@@ -641,27 +803,53 @@ class DownloadWorker(QtCore.QRunnable):
         fix_black_first_frame(self, logger)
 
     def _convert_twitter_gif_files(self, files: list[Path]) -> list[Path]:
-        """Convert X/Twitter animated-GIF MP4 variants back to GIF files."""
+        """Convert X/Twitter video-backed GIF posts to GIF without dropping source frames."""
         ffmpeg_exe = tool_or_name("ffmpeg")
-
         converted_files: list[Path] = []
+
         for path in files:
             path = Path(path)
             if path.suffix.lower() not in {".mp4", ".webm", ".m4v", ".mov"}:
                 converted_files.append(path)
                 continue
 
-            gif_path = get_unique_path(path.parent, f"{path.stem}.gif")
+            gif_path = path.with_suffix(".gif")
+            palette_path = get_unique_path(path.parent, f"{path.stem}.palette.png")
             try:
-                import subprocess
+                if gif_path.exists():
+                    try:
+                        path.unlink()
+                    except Exception:
+                        pass
+                    logger.info(f"Download ({self.id}) Twitter/X GIF already present: {gif_path.name}. Skipping duplicate conversion.")
+                    converted_files.append(gif_path)
+                    continue
+
+                logger.info(f"Download ({self.id}) Twitter/X GIF detected. Building 256-color ffmpeg palette with source timing...")
+                palette_result = subprocess.run(
+                    [
+                        ffmpeg_exe,
+                        "-y",
+                        "-i", str(path),
+                        "-vf", "scale=iw:-1:flags=lanczos,palettegen=max_colors=256:reserve_transparent=0:stats_mode=full",
+                        str(palette_path),
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+                    timeout=180,
+                )
+                if palette_result.returncode != 0 or not palette_path.is_file():
+                    raise Exception((palette_result.stderr or "ffmpeg GIF palette generation failed").strip())
 
                 result = subprocess.run(
                     [
                         ffmpeg_exe,
                         "-y",
                         "-i", str(path),
-                        "-an",
-                        "-vf", "fps=15,scale=iw:-1:flags=lanczos",
+                        "-i", str(palette_path),
+                        "-filter_complex", "scale=iw:-1:flags=lanczos[x];[x][1:v]paletteuse=dither=sierra2_4a",
                         "-loop", "0",
                         str(gif_path),
                     ],
@@ -673,22 +861,69 @@ class DownloadWorker(QtCore.QRunnable):
                 )
                 if result.returncode != 0 or not gif_path.is_file():
                     raise Exception((result.stderr or "ffmpeg GIF conversion failed").strip())
+
                 try:
                     path.unlink()
                 except Exception:
                     pass
-                logger.info(f"Download ({self.id}) Twitter GIF preserved as {gif_path.name}")
+                logger.info(f"Download ({self.id}) Twitter/X GIF preserved as {gif_path.name}")
                 converted_files.append(gif_path)
             except Exception as e:
-                logger.warning(f"Download ({self.id}) Twitter GIF conversion failed for {path.name}: {e}")
+                logger.warning(f"Download ({self.id}) Twitter/X GIF conversion failed for {path.name}: {e}")
                 converted_files.append(path)
+            finally:
+                try:
+                    palette_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
         return converted_files
 
-    def _validate_created_media(self) -> bool:
+    def _reject_unknown_video_files(self) -> bool:
         candidates = [Path(path) for path in self._created_files if Path(path).exists()]
         if self._last_saved_path and Path(self._last_saved_path).exists():
             candidates.append(Path(self._last_saved_path))
         candidates = list(dict.fromkeys(candidates))
+        unknown_video_files = [path for path in candidates if path.suffix.lower() == ".unknown_video"]
+        if not unknown_video_files:
+            return False
+
+        for path in unknown_video_files:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        rejected = {path.resolve() for path in unknown_video_files if path.exists()}
+        self._created_files = [
+            Path(path) for path in self._created_files
+            if Path(path).suffix.lower() != ".unknown_video" or Path(path).resolve() in rejected
+        ]
+        if self._last_saved_path and Path(self._last_saved_path).suffix.lower() == ".unknown_video":
+            self._last_saved_path = None
+        logger.error(
+            f"Download ({self.id}) Rejected {len(unknown_video_files)} unknown_video file(s); "
+            "extractor returned non-media content."
+        )
+        self.signals.progress.emit(self.item, [
+            (TreeColumn.STATUS, "\u274c"),
+            (ItemRoles.HaltedProgressRole, True),
+        ])
+        self._had_error = True
+        return True
+
+    def _validate_created_media(self) -> bool:
+        if self._reject_unknown_video_files():
+            return False
+
+        candidates = [Path(path) for path in self._created_files if Path(path).exists()]
+        if self._last_saved_path and Path(self._last_saved_path).exists():
+            candidates.append(Path(self._last_saved_path))
+        candidates = list(dict.fromkeys(candidates))
+
+        if not candidates:
+            logger.error(f"Download ({self.id}) Extractor returned success but created no output file.")
+            return False
+
         video_candidates = [
             path for path in candidates
             if path.suffix.lower().lstrip(".") in VIDEO_EXTENSIONS
@@ -709,6 +944,9 @@ class DownloadWorker(QtCore.QRunnable):
 
     def _fallback_gallery_dl(self) -> bool:
         return fallback_gallery_dl(self, logger, _GALLERY_DL_LOCK)
+
+    def _fetch_twitter_mirror_media(self):
+        return fetch_twitter_mirror_media(self.link, self.config, self.id, logger)
 
     def _convert_webp_to_jpg(self):
         """Convert only files created by this worker."""
@@ -753,9 +991,20 @@ class DownloadWorker(QtCore.QRunnable):
         if self._catbox_duplicate:
             self.signals.finished.emit(self.id)
             return
-        self._convert_webp_to_jpg()
-        if not self._stop:
-            self._fix_black_first_frame()
+        self._reject_unknown_video_files()
+        if self._stop:
+            self.signals.finished.emit(self.id)
+            return
+        if self._had_error:
+            self.signals.finished.emit(self.id)
+            return
+        archive_selection = bool(
+            self.config.get("general", {}).get("archive_selected_files")
+        )
+        if not archive_selection:
+            self._convert_webp_to_jpg()
+            if not self._stop:
+                self._fix_black_first_frame()
         saved_files = [
             str(path) for path in dict.fromkeys(Path(path) for path in self._created_files)
             if Path(path).is_file()
@@ -780,6 +1029,9 @@ class DownloadWorker(QtCore.QRunnable):
 
     def _download_direct(self) -> bool:
         return direct_download(self, _FOURCHAN_DIRECT_LOCK, logger)
+
+    def _download_archive_selection(self) -> bool:
+        return download_archive_selection(self, logger)
 
     def _download_4chan_archive_thread(self) -> bool:
         return download_archive_thread(self, logger)

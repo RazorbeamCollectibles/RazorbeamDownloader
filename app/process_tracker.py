@@ -31,6 +31,7 @@ class ProcessTracker:
             pass
 
     def run(self, args, should_cancel, cancellation_exception_factory, **kwargs):
+        on_wait = kwargs.pop("on_wait", None)
         process = subprocess.Popen(args, **kwargs)
         self.set(process)
         try:
@@ -43,5 +44,10 @@ class ProcessTracker:
                         self.terminate()
                         process.communicate()
                         raise cancellation_exception_factory()
+                    if on_wait is not None:
+                        try:
+                            on_wait(process)
+                        except Exception:
+                            pass
         finally:
             self.clear(process)

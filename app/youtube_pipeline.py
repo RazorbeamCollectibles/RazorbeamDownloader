@@ -1,6 +1,7 @@
 import datetime
 import logging
 import re
+from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
 from direct_media import youtube_video_id
@@ -12,6 +13,12 @@ from sponsorblock import segment_count as sponsorblock_segment_count
 logger = logging.getLogger(__name__)
 
 _SEGMENT_COUNT_CACHE: dict[tuple[str, tuple[str, ...]], int] = {}
+_INCOMPLETE_DOWNLOAD_SUFFIXES = (".part", ".ytdl", ".tmp", ".temp")
+_NATIVE_COMPONENT_SUFFIX_RE = re.compile(r"\.f\d+\.(?:m4a|m4v|mp4|webm|mov|mkv|aac|opus)$", re.IGNORECASE)
+_COMPLETED_MEDIA_EXTENSIONS = {
+    ".aac", ".flac", ".gif", ".jpeg", ".jpg", ".m4a", ".m4v", ".mkv",
+    ".mov", ".mp3", ".mp4", ".ogg", ".opus", ".png", ".wav", ".webm", ".webp",
+}
 
 
 def _yt_dlp():
@@ -23,6 +30,44 @@ def _yt_dlp():
 def is_youtube_url(link: str) -> bool:
     link_lower = (link or "").lower()
     return "youtube.com" in link_lower or "youtu.be" in link_lower
+
+
+def collection_has_completed_output(paths, last_saved_path=None, output_dir=None, baseline_paths=None) -> bool:
+    """Return true only when a collection produced at least one final media file."""
+    candidates = list(paths or [])
+    if last_saved_path:
+        candidates.append(last_saved_path)
+    baseline = {str(value) for value in (baseline_paths or ())}
+    if output_dir:
+        try:
+            for path in Path(output_dir).iterdir():
+                if path.is_file() and str(path.resolve()) not in baseline:
+                    candidates.append(path)
+        except OSError:
+            pass
+    seen = set()
+    for candidate in candidates:
+        try:
+            path = Path(candidate)
+            resolved = str(path.resolve())
+        except (OSError, TypeError, ValueError):
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        lower_name = path.name.lower()
+        if lower_name.endswith(_INCOMPLETE_DOWNLOAD_SUFFIXES):
+            continue
+        if _NATIVE_COMPONENT_SUFFIX_RE.search(lower_name):
+            continue
+        if path.suffix.lower() not in _COMPLETED_MEDIA_EXTENSIONS:
+            continue
+        try:
+            if path.is_file() and path.stat().st_size > 0:
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def sponsorblock_mode_and_categories(config: dict) -> tuple[str, list[str]]:
@@ -149,11 +194,16 @@ def resolve_batch_display_title(link: str, info_dict: dict, cached_title: str | 
     return str(title) if title else None
 
 
-def install_prepare_filename_hook(ydl, link: str, config: dict, global_utc_core: str) -> None:
+def install_prepare_filename_hook(ydl, link: str, config: dict, global_utc_core: str, source_metadata: dict | None = None) -> None:
     original_prepare = ydl.prepare_filename
 
     def custom_prepare(info_dict, *args, **kwargs):
-        core = _filename_core(info_dict, link, config, global_utc_core)
+        effective_info = dict(info_dict or {})
+        if source_metadata:
+            for key, value in source_metadata.items():
+                if value and (key in {"title", "id"} or not effective_info.get(key)):
+                    effective_info[key] = value
+        core = _filename_core(effective_info, link, config, global_utc_core)
         ext = info_dict.get("ext", "")
         if ext == "gif" or link.rstrip("/").lower().endswith(".gif"):
             ydl.params["outtmpl"]["default"] = f"{core}.gif"
@@ -210,6 +260,8 @@ def _apply_optional_4chan_date(core: str, general: dict, chan_print_date: bool) 
 def _standard_filename_core(info_dict: dict, link: str, extractor: str, vid_id: str, title: str, general: dict) -> str:
     extractor_lower = extractor.lower()
     link_lower = (link or "").lower()
+    if "reddit.com/media" in link_lower:
+        return _concrete_dropdown_filename_core(vid_id, title, general)
     if extractor_lower in ("twitter", "x", "twitterbroadcast", "twittercard") or "x.com/" in link_lower or "twitter.com/" in link_lower:
         if general.get("twitter_social_filename", False):
             return _twitter_filename_core(info_dict, link, vid_id, title, general)
@@ -234,6 +286,21 @@ def _dropdown_filename_core(vid_id: str, title: str, general: dict) -> str:
         2: "%(id)s - %(title)s",
         3: "%(title)s - %(id)s",
     }.get(fn_format, "%(id)s")
+
+
+def _concrete_dropdown_filename_core(vid_id: str, title: str, general: dict) -> str:
+    clean_id = sanitize_filename_core(str(vid_id or ""), fallback="reddit")
+    clean_title = sanitize_filename_core(str(title or ""), fallback=clean_id)
+    if filename_duplicates_title(clean_id, clean_title):
+        return clean_title
+
+    fn_format = general.get("filename_format", 0)
+    return {
+        0: clean_id,
+        1: clean_title,
+        2: f"{clean_id} - {clean_title}",
+        3: f"{clean_title} - {clean_id}",
+    }.get(fn_format, clean_id)
 
 
 def _filename_character_limit(general: dict) -> int:

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import uuid
+import json
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -139,7 +140,7 @@ def _video_frame_rate(video_path: Path) -> str | None:
                 "-show_entries",
                 "stream=avg_frame_rate,r_frame_rate",
                 "-of",
-                "default=noprint_wrappers=1:nokey=1",
+                "json",
                 str(video_path),
             ],
             stdout=subprocess.PIPE,
@@ -150,15 +151,28 @@ def _video_frame_rate(video_path: Path) -> str | None:
         )
         if result.returncode != 0:
             return None
-        for candidate in (result.stdout or "").splitlines():
+        payload = json.loads(result.stdout or "{}")
+        stream = (payload.get("streams") or [{}])[0]
+        candidates = [
+            stream.get("avg_frame_rate"),
+            stream.get("r_frame_rate"),
+        ]
+        for candidate in candidates:
+            if not isinstance(candidate, str):
+                continue
             candidate = candidate.strip()
             if not candidate or candidate in {"0/0", "N/A"}:
                 continue
-            if re.fullmatch(r"\d+(?:/\d+)?(?:\.\d+)?", candidate):
+            if re.fullmatch(r"\d+(?:/\d+)?(?:\.\d+)?", candidate) and _sane_frame_rate(candidate):
                 return candidate
     except Exception:
         return None
     return None
+
+
+def _sane_frame_rate(frame_rate: str | None) -> bool:
+    value = _frame_rate_value(frame_rate)
+    return value is not None and 1.0 <= value <= 120.0
 
 
 def _frame_rate_value(frame_rate: str | None) -> float | None:
@@ -311,6 +325,8 @@ def _replace_first_preview_frame(worker, logger, video_path: Path, frame_path: P
         f"Download ({worker.id}) Preview frame: replacing first frame with frame from {source_timestamp:.1f}s "
         f"via ffmpeg.{fps_suffix}{bitrate_suffix}"
     )
+    if width * height >= 3840 * 2160:
+        logger.info("ALERT: 4K video file! This might take some time...")
     last_bucket = 0
     stream_closed = False
     expected_duration = max(duration, 0.1)
@@ -349,6 +365,10 @@ def _replace_first_preview_frame(worker, logger, video_path: Path, frame_path: P
         stderr = "".join(stderr_lines).strip()
         if stderr:
             logger.warning(f"Download ({worker.id}) Preview frame replacement failed: {stderr}")
+        try:
+            temp_output.unlink(missing_ok=True)
+        except Exception:
+            pass
         return False
     if last_bucket < 100:
         logger.info(f"Download ({worker.id}) Preview frame replacement via ffmpeg: 100% processed.")
@@ -357,6 +377,10 @@ def _replace_first_preview_frame(worker, logger, video_path: Path, frame_path: P
     try:
         if verify_frame and _frame_is_black(verify_frame):
             logger.warning(f"Download ({worker.id}) Preview frame replacement finished, but first frame still appears black.")
+            try:
+                temp_output.unlink(missing_ok=True)
+            except Exception:
+                pass
             return False
     finally:
         try:

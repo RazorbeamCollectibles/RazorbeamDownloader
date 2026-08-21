@@ -58,6 +58,31 @@ class SiteDialogsMixin:
     def is_booru_link(self, link):
         return is_booru_url(link)
 
+    def is_archive_catalog_link(self, link):
+        from archive_org import is_archive_catalog_url
+
+        return is_archive_catalog_url(link)
+
+    def prepare_archive_config(self, link):
+        from ui.archive_dialog import ArchiveSelectionDialog
+
+        dialog = ArchiveSelectionDialog(
+            link,
+            self.config.get("general", {}).get("filesize_format", "binary"),
+            self,
+        )
+        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return None
+        selected_files = dialog.selected_files()
+        if not selected_files:
+            return None
+
+        config = self.config.copy()
+        config["general"] = self.config["general"].copy()
+        config["general"]["archive_selected_files"] = selected_files
+        config["general"]["archive_catalog_mode"] = dialog.catalog_mode
+        return config
+
     def host_from_codes(self, *codes):
         return "".join(chr(code) for code in codes)
 

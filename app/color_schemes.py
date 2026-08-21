@@ -10,12 +10,93 @@ from pathlib import Path
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from color_theme import default_colors, sync_active_colors
-from utils import BIN_DIR
+from utils import SHARED_COLOR_SCHEMES_DIR
 
 logger = logging.getLogger(__name__)
-SCHEMES_DIR = BIN_DIR / "color_schemes"
-DEFAULT_SCHEME_PATH = SCHEMES_DIR / "Default.json"
+SCHEMES_DIR = SHARED_COLOR_SCHEMES_DIR
+DEFAULT_SCHEME_PATH = SCHEMES_DIR / "Bright Buttons.json"
 MAX_SCHEMES = 10
+
+LEGACY_SCHEME = {
+    "ui": {
+        "window_background": "#202020",
+        "input_background": "#151515",
+        "panel_background": "#1e1e1e",
+        "panel_hover": "#2a2a2a",
+        "border": "#303030",
+        "strong_border": "#404040",
+        "text": "#ffffff",
+        "accent": "#6802a7",
+        "button_background": "#2a2a2a",
+        "button_hover": "#303030",
+        "button_border": "#404040",
+        "progress": "#911bff",
+        "success": "#00ff00",
+        "error": "#ff0000",
+        "warning": "#ffff00",
+        "restricted_text": "#b5bd68",
+        "dialog_background": "#1e1e2e",
+        "dialog_panel": "#313244",
+        "dialog_border": "#45475a",
+        "dialog_text": "#cdd6f4",
+        "dialog_muted_text": "#a6adc8",
+        "dialog_accent": "#7b42ff",
+        "dialog_accent_hover": "#925cff",
+    },
+    "log": {
+        "date": "#ffffff",
+        "time": "#adadad",
+        "metadata": "#636363",
+        "text": "#8200f0",
+        "link": "#4754ff",
+        "search_highlight": "#ef0fff",
+        "error": "#ff0000",
+        "alert": "#ffaa00",
+        "success": "#00e52b",
+    },
+}
+
+BUILT_IN_SCHEMES = {
+    "Legacy": LEGACY_SCHEME,
+    "Tropical": {
+            "ui": {
+                    "window_background": "#f1dfc0",
+                    "input_background": "#fff8e8",
+                    "panel_background": "#f7e9cf",
+                    "panel_hover": "#ead3aa",
+                    "border": "#27c7ca",
+                    "strong_border": "#00939b",
+                    "text": "#2a1a10",
+                    "accent": "#00a8b0",
+                    "button_background": "#e08136",
+                    "button_hover": "#f0953f",
+                    "button_border": "#bd641f",
+                    "progress": "#19cfd3",
+                    "success": "#2d8c45",
+                    "error": "#b7352d",
+                    "warning": "#e69a22",
+                    "restricted_text": "#79511e",
+                    "dialog_background": "#f1dfc0",
+                    "dialog_panel": "#fff8e8",
+                    "dialog_border": "#22aeb2",
+                    "dialog_text": "#2a1a10",
+                    "dialog_muted_text": "#79511e",
+                    "dialog_accent": "#d9782f",
+                    "dialog_accent_hover": "#ee903f"
+            },
+            "log": {
+                    "date": "#2a1a10",
+                    "time": "#79511e",
+                    "metadata": "#8a6a46",
+                    "text": "#007f87",
+                    "link": "#0066aa",
+                    "search_highlight": "#e08136",
+                    "error": "#b7352d",
+                    "alert": "#e69a22",
+                    "success": "#2d8c45"
+            }
+    },
+}
 
 
 def ensure_default_scheme():
@@ -23,7 +104,12 @@ def ensure_default_scheme():
         SCHEMES_DIR.mkdir(parents=True, exist_ok=True)
         if not DEFAULT_SCHEME_PATH.exists():
             write_scheme(DEFAULT_SCHEME_PATH, default_colors())
-            logger.info(f"Color scheme: Default color scheme saved to {DEFAULT_SCHEME_PATH}")
+            logger.info(f"Color scheme: Bright Buttons color scheme saved to {DEFAULT_SCHEME_PATH}")
+        for name, colors in BUILT_IN_SCHEMES.items():
+            path = SCHEMES_DIR / f"{name}.json"
+            if not path.exists():
+                write_scheme(path, colors)
+                logger.info(f"Color scheme: {name} color scheme saved to {path}")
         return True
     except OSError as exc:
         logger.warning(f"Color scheme: Could not initialize saved scheme folder {SCHEMES_DIR}: {exc}")
@@ -35,7 +121,7 @@ def write_scheme(path, colors):
 
 
 def read_scheme(path):
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     holder = {"colors": data}
     sync_active_colors(holder)
     return holder["colors"]
@@ -93,11 +179,11 @@ class ColorSchemesDialog(QtWidgets.QDialog):
         self._scheme_snapshot = ()
         self.refresh()
         self.scheme_watcher = QtCore.QFileSystemWatcher(self)
-        if SCHEMES_DIR.exists():
-            self.scheme_watcher.addPath(str(SCHEMES_DIR))
+        self.update_scheme_watches()
         self.scheme_watcher.directoryChanged.connect(self.schedule_refresh)
+        self.scheme_watcher.fileChanged.connect(self.schedule_refresh)
         self.scheme_refresh_timer = QtCore.QTimer(self)
-        self.scheme_refresh_timer.setInterval(500)
+        self.scheme_refresh_timer.setInterval(250)
         self.scheme_refresh_timer.timeout.connect(self.refresh_if_changed)
         self.scheme_refresh_timer.start()
 
@@ -118,8 +204,23 @@ class ColorSchemesDialog(QtWidgets.QDialog):
             if self.list_widget.currentRow() < 0 and self.list_widget.count():
                 self.list_widget.setCurrentRow(0)
             self._scheme_snapshot = self.scheme_snapshot()
+            self.update_scheme_watches()
         finally:
             self._refreshing = False
+
+    def update_scheme_watches(self):
+        if not hasattr(self, "scheme_watcher"):
+            return
+        ensure_default_scheme()
+        watched = set(self.scheme_watcher.directories()) | set(self.scheme_watcher.files())
+        desired = set()
+        if SCHEMES_DIR.exists():
+            desired.add(str(SCHEMES_DIR))
+            desired.update(str(path) for path in SCHEMES_DIR.glob("*.json"))
+        for path in watched - desired:
+            self.scheme_watcher.removePath(path)
+        for path in desired - watched:
+            self.scheme_watcher.addPath(path)
 
     def scheme_snapshot(self):
         if not SCHEMES_DIR.exists():
@@ -134,9 +235,10 @@ class ColorSchemesDialog(QtWidgets.QDialog):
         return tuple(sorted(snapshot))
 
     def schedule_refresh(self, _path=None):
-        QtCore.QTimer.singleShot(75, self.refresh_if_changed)
+        QtCore.QTimer.singleShot(25, self.refresh_if_changed)
 
     def refresh_if_changed(self):
+        self.update_scheme_watches()
         if self.scheme_snapshot() != self._scheme_snapshot:
             self.refresh()
 

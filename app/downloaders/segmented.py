@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from cancellation_runtime import sleep_interruptibly
-from downloaders.filename import format_file_size, get_unique_path
+from downloaders.filename import get_unique_path
 from http_client import chrome_html_headers, chrome_session, curl_requests
 from tool_paths import tool_or_name
 from utils import TreeColumn
@@ -27,7 +27,6 @@ def download_segmented_site(worker, logger):
     self = worker
     try:
         requests = curl_requests()
-        from concurrent.futures import ThreadPoolExecutor
     except Exception as e:
         logger.error(f"Download ({self.id}) curl_cffi is required for Segmented site downloads: {e}")
         self.signals.progress.emit(self.item, [

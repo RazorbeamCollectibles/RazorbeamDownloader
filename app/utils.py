@@ -13,7 +13,8 @@ ROOT.mkdir(parents=True, exist_ok=True)
 BIN_DIR = LOCAL_DATA_DIR / "dependencies"
 PY_DEPS_ROOT = BIN_DIR / "python"
 COOKIES_DIR = BIN_DIR / "cookies"
-for _runtime_dir in (LOCAL_DATA_DIR, BIN_DIR, PY_DEPS_ROOT, COOKIES_DIR, BIN_DIR / "color_schemes"):
+SHARED_COLOR_SCHEMES_DIR = _LOCAL_APPDATA / "RazorbeamCollectibles" / "RazorbeamColorSchemes"
+for _runtime_dir in (LOCAL_DATA_DIR, BIN_DIR, PY_DEPS_ROOT, COOKIES_DIR, SHARED_COLOR_SCHEMES_DIR):
     _runtime_dir.mkdir(parents=True, exist_ok=True)
 _PY_DEPS_DIR = None
 
@@ -166,6 +167,7 @@ class ItemRoles:
     CookieRetryAllowedRole = QtCore.Qt.UserRole + 12
     CookiePromptedRole = QtCore.Qt.UserRole + 13
     ResumeSourceIdRole = QtCore.Qt.UserRole + 14
+    WebpageRetryRole = QtCore.Qt.UserRole + 15
     SortValueRole = QtCore.Qt.UserRole + 20
 
 

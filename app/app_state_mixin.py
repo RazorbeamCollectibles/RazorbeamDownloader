@@ -10,7 +10,6 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from color_theme import halted_progress_bar_stylesheet, progress_bar_stylesheet, reset_colors, sync_active_colors, ui_color
 from color_schemes import ColorSchemesDialog, ensure_default_scheme
-from exhentai_passport import sync_exhentai_passport_cookie_file
 from runtime_support import BROWSE_COOKIE_BROWSER_VALUE, infer_cookie_browser_from_exe
 from sponsorblock import DEFAULT_CATEGORIES as SPONSORBLOCK_DEFAULT_CATEGORIES
 from utils import COOKIES_DIR, RESOURCE_ROOT, ROOT, ItemRoles, TreeColumn, ensure_python_deps_path, load_toml, save_toml, saved_file_identity
@@ -95,6 +94,14 @@ class AppStateMixin:
         self.config["general"]["extract_clipboard_urls"] = self.cb_extract_clipboard_urls.isChecked()
         self.config["general"]["shutdown_after"] = self.cb_shutdown.isChecked()
         self.config["general"]["run_on_startup"] = self.cb_run_on_startup.isChecked()
+        self.config["general"]["article_dark_mode"] = self.cb_article_dark_mode.isChecked()
+        self.config["general"]["article_embed_social_media"] = self.cb_article_embed_social_media.isChecked()
+        self.config["general"]["article_download_social_media"] = self.cb_article_download_social_media.isChecked()
+        self.config["general"].pop("article_embed_twitter_media", None)
+        self.config["general"].pop("article_download_twitter_media", None)
+        self.config["general"]["suppress_article_oversize_warning"] = (
+            self.cb_suppress_article_oversize_warning.isChecked()
+        )
         remember_window_position = self.cb_remember_window_position.isChecked()
         self.config["general"]["remember_window_position"] = remember_window_position
         if remember_window_position:
@@ -110,6 +117,7 @@ class AppStateMixin:
         self.config["general"]["instagram_social_filename"] = self.cb_instagram_social_filename.isChecked()
         self.config["general"]["twitter_social_filename"] = self.cb_twitter_social_filename.isChecked()
         self.config["general"]["sadpanda_disable_date"] = self.cb_sadpanda_disable_date.isChecked()
+        self.config["general"]["archive_org_disable_date"] = self.cb_archive_org_disable_date.isChecked()
         self.config["general"]["filename_character_limit"] = max(25, min(180, int(self.sb_filename_character_limit.value())))
         self.config["general"]["4chan_only_filename"] = self.cb_4chan_filename.isChecked()
         self.config["general"]["4chan_utc_filenames"] = self.cb_4chan_utc_filename.isChecked()
@@ -216,6 +224,9 @@ class AppStateMixin:
             return
         width = max(128, *(button.sizeHint().width() + 18 for button in buttons))
         height = max(30, *(button.sizeHint().height() + 8 for button in buttons))
+        spacer = getattr(self, "bottom_action_spacer", None)
+        if spacer is not None:
+            spacer.setFixedSize(1, height)
         for button in buttons:
             button.setMinimumSize(width, height)
             button.setMaximumWidth(width)
@@ -459,6 +470,8 @@ class AppStateMixin:
                     QtCore.QMetaObject.invokeMethod(self.label, "setText", QtCore.Qt.ConnectionType.QueuedConnection, QtCore.Q_ARG(str, "✔"))
                     QtCore.QMetaObject.invokeMethod(self.label, "setStyleSheet", QtCore.Qt.ConnectionType.QueuedConnection, QtCore.Q_ARG(str, f"color: {ui_color('success')};"))
                     logger.info(f"Successfully extracted cookies from {self.browser_name} to {cookie_path}")
+                    from exhentai_passport import sync_exhentai_passport_cookie_file
+
                     passport_result = sync_exhentai_passport_cookie_file(cookie_path)
                     if passport_result.changed:
                         logger.info(passport_result.message)
@@ -530,6 +543,22 @@ class AppStateMixin:
         run_on_startup = self.config["general"].get("run_on_startup", False)
         self.startup_run_on_startup_requested = run_on_startup
         self.cb_run_on_startup.setChecked(run_on_startup)
+        self.cb_article_dark_mode.setChecked(self.config["general"].get("article_dark_mode", False))
+        self.cb_article_embed_social_media.setChecked(
+            self.config["general"].get(
+                "article_embed_social_media",
+                self.config["general"].get("article_embed_twitter_media", False),
+            )
+        )
+        self.cb_article_download_social_media.setChecked(
+            self.config["general"].get(
+                "article_download_social_media",
+                self.config["general"].get("article_download_twitter_media", False),
+            )
+        )
+        self.cb_suppress_article_oversize_warning.setChecked(
+            self.config["general"].get("suppress_article_oversize_warning", False)
+        )
 
         self.dd_preset.addItems(self.config["presets"].keys())
         self.dd_preset.setCurrentIndex(self.config["general"].get("current_preset", 0))
@@ -547,6 +576,7 @@ class AppStateMixin:
         self.cb_instagram_social_filename.setChecked(self.config["general"].get("instagram_social_filename", True))
         self.cb_twitter_social_filename.setChecked(self.config["general"].get("twitter_social_filename", True))
         self.cb_sadpanda_disable_date.setChecked(self.config["general"].get("sadpanda_disable_date", False))
+        self.cb_archive_org_disable_date.setChecked(self.config["general"].get("archive_org_disable_date", False))
         filename_character_limit = self.config["general"].get("filename_character_limit", 100)
         try:
             filename_character_limit = int(filename_character_limit)

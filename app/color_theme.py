@@ -14,6 +14,9 @@ UI_COLOR_DEFS = (
     ("strong_border", "Strong borders", "#404040"),
     ("text", "Primary text", "#ffffff"),
     ("accent", "Primary accent", "#6802a7"),
+    ("button_background", "Button background", "#6802a7"),
+    ("button_hover", "Button hover and highlight", "#911bff"),
+    ("button_border", "Button border", "#6802a7"),
     ("progress", "Progress bars", "#911bff"),
     ("success", "Success status", "#00ff00"),
     ("error", "Error status", "#ff0000"),
@@ -64,12 +67,14 @@ def sync_active_colors(config):
     defaults = default_colors()
     for section, active in (("ui", _ACTIVE_UI), ("log", _ACTIVE_LOG)):
         stored = colors.setdefault(section, {})
-        normalized = {}
+        if not isinstance(stored, dict):
+            stored = {}
+        normalized = dict(stored)
         for key, fallback in defaults[section].items():
             normalized[key] = normalize_hex(stored.get(key), fallback)
         colors[section] = normalized
         active.clear()
-        active.update(normalized)
+        active.update({key: normalized[key] for key in defaults[section]})
     return colors
 
 
@@ -107,7 +112,7 @@ def search_bar_stylesheet():
         f"QLineEdit {{ background-color: {ui_color('input_background')}; color: {ui_color('text')}; "
         f"border: 1px solid {ui_color('accent')}; padding: 3px 10px 3px 3px; }}"
         f"QPushButton {{ background-color: transparent; border: none; color: {ui_color('accent')}; "
-        "padding: 0px; text-align: center; }"
+        "padding: 0px; text-align: center; font-weight: normal; }"
         f"QPushButton:hover {{ color: {log_color('search_highlight')}; }}"
         f"QCheckBox {{ color: {ui_color('text')}; spacing: 5px; }}"
     )
@@ -127,7 +132,7 @@ def dialog_stylesheet():
         QLabel {{ color: {ui_color('dialog_text')}; font-size: 12px; }}
         QPushButton {{
             background-color: {ui_color('dialog_accent')}; color: {ui_color('text')};
-            border: none; border-radius: 4px; padding: 8px 16px; font-weight: bold;
+            border: 1px solid {ui_color('button_border')}; border-radius: 4px; padding: 8px 16px; font-weight: normal;
         }}
         QPushButton:hover {{ background-color: {ui_color('dialog_accent_hover')}; }}
         QPlainTextEdit {{
@@ -156,7 +161,34 @@ def apply_application_theme(app=None):
     palette.setColor(QtGui.QPalette.ColorRole.Highlight, QtGui.QColor(ui_color("accent")))
     palette.setColor(QtGui.QPalette.ColorRole.HighlightedText, QtGui.QColor(ui_color("text")))
     app.setPalette(palette)
+    legacy_buttons = (
+        ui_color("button_background").lower() == ui_color("panel_hover").lower()
+        and ui_color("button_border").lower() == ui_color("strong_border").lower()
+    )
+    if legacy_buttons:
+        button_style = (
+            f"QPushButton {{ background-color: {ui_color('button_background')}; color: {ui_color('text')}; "
+            f"border: 1px solid {ui_color('button_border')}; border-radius: 2px; padding: 4px 10px; font-weight: normal; }} "
+            f"QPushButton:hover {{ background-color: {ui_color('button_hover')}; }} "
+            f"QPushButton:pressed {{ background-color: {ui_color('input_background')}; }} "
+            f"QPushButton:disabled {{ background-color: {ui_color('button_background')}; color: {ui_color('text')}; border: 1px solid {ui_color('button_border')}; }}"
+        )
+    else:
+        button_style = (
+            f"QPushButton {{ background-color: {ui_color('button_background')}; color: {ui_color('text')}; "
+            f"border: 1px solid {ui_color('button_border')}; border-radius: 4px; padding: 7px 14px; font-weight: normal; }} "
+            f"QPushButton:hover {{ background-color: {ui_color('button_hover')}; }} "
+            f"QPushButton:pressed {{ background-color: {ui_color('dialog_accent_hover')}; }} "
+            f"QPushButton:disabled {{ background-color: {ui_color('button_background')}; color: {ui_color('text')}; border: 1px solid {ui_color('button_border')}; }}"
+        )
     app.setStyleSheet(
         f"QToolTip {{ color: {ui_color('text')}; background-color: {ui_color('input_background')}; "
-        f"border: 1px solid {ui_color('strong_border')}; }} QTabBar::tab {{ padding: 6px 16px; }}"
+        f"border: 1px solid {ui_color('strong_border')}; }} "
+        f"QTabWidget::pane {{ border: 1px solid {ui_color('border')}; top: -1px; }} "
+        f"QTabBar {{ qproperty-drawBase: 0; min-height: 28px; max-height: 28px; }} "
+        f"QTabBar::tab {{ min-height: 28px; max-height: 28px; padding: 0px 16px; margin: 0px; "
+        f"border: 1px solid {ui_color('border')}; background-color: {ui_color('input_background')}; color: {ui_color('text')}; }} "
+        f"QTabBar::tab:selected {{ background-color: {ui_color('button_hover')}; border-color: {ui_color('button_hover')}; color: {ui_color('text')}; }} "
+        f"QTabBar::tab:hover:!selected {{ background-color: {ui_color('input_background')}; border-color: {ui_color('border')}; color: {ui_color('text')}; }} "
+        + button_style
     )

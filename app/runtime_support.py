@@ -53,6 +53,14 @@ def stored_cookie_file(browser: str) -> Path | None:
     return path if path.is_file() else None
 
 
+def apply_yt_dlp_resume_policy(options: dict) -> dict:
+    """Keep interrupted downloads resumable and never fork completed files into duplicates."""
+    options["overwrites"] = False
+    options["continuedl"] = True
+    options["nopart"] = False
+    return options
+
+
 def looks_like_http_403(exc: Exception) -> bool:
     text = str(exc)
     return "403" in text and ("HTTP Error 403" in text or "status 403" in text or "403 Forbidden" in text)

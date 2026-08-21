@@ -49,9 +49,9 @@ class DownloadListMixin:
     def open_menu(self, position):
         menu = QtWidgets.QMenu()
 
-        delete_action = menu.addAction(qta_icon("mdi6.trash-can"), "Delete")
-        copy_url_action = menu.addAction(qta_icon("mdi6.content-copy"), "Copy URL")
-        open_folder_action = menu.addAction(qta_icon("mdi6.folder-open"), "Open Folder")
+        delete_action = menu.addAction("Delete")
+        copy_url_action = menu.addAction("Copy URL")
+        open_folder_action = menu.addAction("Open Folder")
 
         item = self.tw.itemAt(position)
 
@@ -68,10 +68,13 @@ class DownloadListMixin:
             )
             cancel_row_action = None
             resume_row_action = None
+            webpage_retry_action = None
             if row_is_active:
-                cancel_row_action = menu.addAction(qta_icon("mdi6.cancel"), "Cancel this download")
+                cancel_row_action = menu.addAction("Cancel this download")
             elif row_is_halted:
-                resume_row_action = menu.addAction(qta_icon("mdi6.play"), "Resume this download")
+                resume_row_action = menu.addAction("Resume this download")
+            if not row_is_active and item.text(TreeColumn.STATUS) in ("\u274c", "âŒ"):
+                webpage_retry_action = menu.addAction("Retry as webpage")
             current_sleep = item.data(0, ItemRoles.SleepSecondsRole)
             if current_sleep is None and worker is not None:
                 current_sleep = getattr(worker, "sleep_seconds", None)
@@ -92,6 +95,8 @@ class DownloadListMixin:
                 self.cancel_download_item(item)
             elif action == resume_row_action:
                 self.resume_download_item(item)
+            elif action == webpage_retry_action:
+                self.retry_download_item(item, as_webpage=True)
             elif action == sleep_action:
                 if is_ehentai_url(item_link):
                     self.show_sadpanda_sleep_locked_dialog()
@@ -276,7 +281,7 @@ class DownloadListMixin:
         else:
             self.open_folder(os.path.dirname(filepath))
 
-    def retry_download_item(self, item):
+    def retry_download_item(self, item, as_webpage: bool = False):
         link = item.data(0, ItemRoles.LinkRole)
         path = item.data(0, ItemRoles.PathRole) or self.le_path.text()
         preset = item.data(0, ItemRoles.PresetRole) or self.dd_preset.currentText()
@@ -298,6 +303,7 @@ class DownloadListMixin:
         item.setText(TreeColumn.STATUS, "⏳")
         item.setText(TreeColumn.BATCH, "-")
         item.setData(0, ItemRoles.HaltedProgressRole, False)
+        item.setData(0, ItemRoles.WebpageRetryRole, bool(as_webpage))
         pb = self.tw.itemWidget(item, TreeColumn.PROGRESS)
         if pb:
             pb.setValue(0)
@@ -306,7 +312,10 @@ class DownloadListMixin:
         worker = self.create_download_worker(item, config, link, path, preset)
         source_id = item.data(0, ItemRoles.ResumeSourceIdRole) or old_id
         item.setData(0, ItemRoles.ResumeSourceIdRole, source_id)
-        logger.info(f"Resuming cancelled download ({new_id}) from Download ({source_id}): {link}")
+        if as_webpage:
+            logger.info(f"Retrying Download ({source_id}) as webpage in Download ({new_id}): {link}")
+        else:
+            logger.info(f"Resuming cancelled download ({new_id}) from Download ({source_id}): {link}")
         self.queue_worker(new_id, worker, autostart=True)
 
     def clear_downloads(self):

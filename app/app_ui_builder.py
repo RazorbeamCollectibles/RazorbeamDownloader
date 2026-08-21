@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import logging
 import os
@@ -10,7 +10,6 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from color_theme import (
     LOG_COLOR_DEFS,
     UI_COLOR_DEFS,
-    progress_bar_stylesheet,
     search_bar_stylesheet,
     splitter_stylesheet,
     ui_color,
@@ -83,7 +82,29 @@ class DownloadTreeWidget(QtWidgets.QTreeWidget):
         return QtCore.Qt.DropAction.CopyAction
 
 
+class StableTabBar(QtWidgets.QTabBar):
+    TAB_HEIGHT = 28
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        return QtCore.QSize(hint.width(), self.TAB_HEIGHT)
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        return QtCore.QSize(hint.width(), self.TAB_HEIGHT)
+
+    def tabSizeHint(self, index):
+        hint = super().tabSizeHint(index)
+        return QtCore.QSize(hint.width(), self.TAB_HEIGHT)
+
+
 class StableTabWidget(QtWidgets.QTabWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        tab_bar = StableTabBar(self)
+        tab_bar.setFixedHeight(StableTabBar.TAB_HEIGHT)
+        self.setTabBar(tab_bar)
+
     def sizeHint(self):
         return QtCore.QSize(0, 0)
 
@@ -210,28 +231,36 @@ def build_main_window_ui(self) -> None:
         self.horizontalLayout_2.indexOf(self.pb_download),
         self.pb_copy_log,
     )
+    self.pb_toggle_all_options = QtWidgets.QPushButton("Show all")
+    self.horizontalLayout_2.insertWidget(
+        self.horizontalLayout_2.indexOf(self.pb_download),
+        self.pb_toggle_all_options,
+    )
+    self.horizontalLayout_2.removeItem(self.horizontalSpacer_2)
+    self.horizontalLayout_2.addItem(self.horizontalSpacer_2)
     self.bottom_action_spacer = QtWidgets.QWidget()
-    self.bottom_action_spacer.setFixedSize(1, 36)
     self.horizontalLayout_2.insertWidget(0, self.bottom_action_spacer)
     self.horizontalLayout_2.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
-    for action_button in (self.pb_clear_downloads, self.pb_print_log, self.pb_copy_log, self.pb_download):
+    for action_button in (self.pb_clear_downloads, self.pb_download, self.pb_print_log, self.pb_copy_log, self.pb_toggle_all_options):
         size_policy = action_button.sizePolicy()
         size_policy.setRetainSizeWhenHidden(False)
         action_button.setSizePolicy(size_policy)
     bottom_action_buttons = (
         self.pb_clear_downloads,
+        self.pb_download,
         self.pb_print_log,
         self.pb_copy_log,
-        self.pb_download,
+        self.pb_toggle_all_options,
     )
     self.bottom_action_buttons = bottom_action_buttons
     bottom_action_width = max(128, *(button.sizeHint().width() + 18 for button in bottom_action_buttons))
     bottom_action_height = max(30, *(button.sizeHint().height() + 8 for button in bottom_action_buttons))
+    self.bottom_action_spacer.setFixedSize(1, bottom_action_height)
     for action_button in bottom_action_buttons:
-        action_button.setMinimumSize(bottom_action_width, bottom_action_height)
-        action_button.setMaximumWidth(bottom_action_width)
+        action_button.setFixedSize(bottom_action_width, bottom_action_height)
         action_button.setProperty("rbVisibleMinimumWidth", bottom_action_width)
         action_button.setProperty("rbVisibleMaximumWidth", bottom_action_width)
+        self.horizontalLayout_2.setAlignment(action_button, QtCore.Qt.AlignmentFlag.AlignVCenter)
     self.te_link.setPlaceholderText("Paste your links here!")
 
     self.options_widget = QtWidgets.QWidget()
@@ -243,9 +272,6 @@ def build_main_window_ui(self) -> None:
     self.options_outer_layout = QtWidgets.QVBoxLayout(self.options_widget)
     self.options_outer_layout.setContentsMargins(8, 8, 8, 8)
     self.options_outer_layout.setSpacing(6)
-    self.pb_toggle_all_options = QtWidgets.QPushButton("Show all")
-    self.options_outer_layout.addWidget(self.pb_toggle_all_options, 0, QtCore.Qt.AlignmentFlag.AlignRight)
-
     self.options_scroll = QtWidgets.QScrollArea()
     self.options_scroll.setWidgetResizable(True)
     self.options_scroll.setMinimumSize(0, 0)
@@ -270,6 +296,12 @@ def build_main_window_ui(self) -> None:
     self.cb_remember_window_position = QtWidgets.QCheckBox("Remember window position")
     self.cb_ontop = QtWidgets.QCheckBox("Always on top")
     self.cb_run_on_startup = QtWidgets.QCheckBox("Run program on startup")
+    self.cb_article_dark_mode = QtWidgets.QCheckBox("Use dark mode for articles")
+    self.cb_article_embed_social_media = QtWidgets.QCheckBox("Embed full social media")
+    self.cb_article_download_social_media = QtWidgets.QCheckBox(
+        "Always download embedded social media separately"
+    )
+    self.cb_suppress_article_oversize_warning = QtWidgets.QCheckBox("Suppress oversize warning")
     self.lbl_font_size = QtWidgets.QLabel("Font size")
     self.install_cursor_tooltip(self.lbl_font_size, "Log can be adjusted with Ctrl+Scroll Wheel.")
     self.dd_font_size = NoWheelComboBox()
@@ -302,6 +334,11 @@ def build_main_window_ui(self) -> None:
     self.install_cursor_tooltip(
         self.cb_sadpanda_disable_date,
         "Downloads continuing past midnight will no longer break file order.",
+    )
+    self.cb_archive_org_disable_date = QtWidgets.QCheckBox("Archive.org: Disable date")
+    self.install_cursor_tooltip(
+        self.cb_archive_org_disable_date,
+        "Useful for objects that already have a date.",
     )
     self.lbl_filename_character_limit = QtWidgets.QLabel("Character limit")
     self.sb_filename_character_limit = SelectAllSpinBox()
@@ -392,10 +429,10 @@ def build_main_window_ui(self) -> None:
     self.pb_update = QtWidgets.QPushButton("Force update dependencies")
     self.pb_site_blacklist = QtWidgets.QPushButton("Site blacklist")
     self.color_controls = {"ui": {}, "log": {}}
-    self.pb_saved_color_schemes = QtWidgets.QPushButton("Saved color schemes")
-    self.pb_reset_all_colors = QtWidgets.QPushButton("Reset all colors to default")
-    self.pb_reset_ui_colors = QtWidgets.QPushButton("Reset only UI colors to default")
-    self.pb_reset_log_colors = QtWidgets.QPushButton("Reset only Log colors to default")
+    self.pb_saved_color_schemes = QtWidgets.QPushButton("Color schemes")
+    self.pb_reset_all_colors = QtWidgets.QPushButton("Reset all colors")
+    self.pb_reset_ui_colors = QtWidgets.QPushButton("Reset UI colors")
+    self.pb_reset_log_colors = QtWidgets.QPushButton("Reset log colors")
 
     def option_row(widget):
         row = QtWidgets.QHBoxLayout()
@@ -519,11 +556,18 @@ def build_main_window_ui(self) -> None:
         option_row(self.pb_site_blacklist),
         option_row(self.pb_update),
     ])
+    add_section("Articles", [
+        option_row(self.cb_article_dark_mode),
+        option_row(self.cb_article_embed_social_media),
+        option_row(self.cb_article_download_social_media),
+        option_row(self.cb_suppress_article_oversize_warning),
+    ])
     add_section("Filenames", [
         option_row(self.cb_utc_filename),
         option_row(self.cb_instagram_social_filename),
         option_row(self.cb_twitter_social_filename),
         option_row(self.cb_sadpanda_disable_date),
+        option_row(self.cb_archive_org_disable_date),
         two_item_row(self.lbl_filename_character_limit, self.sb_filename_character_limit),
         self.lbl_filename,
         self.dd_filename,
@@ -564,7 +608,7 @@ def build_main_window_ui(self) -> None:
         self.pb_reset_log_colors,
     ):
         self.color_scheme_section.content_layout.addWidget(scheme_button, 0, QtCore.Qt.AlignmentFlag.AlignLeft)
-    add_section("Color Coding", [
+    add_section("Appearance", [
         self.ui_color_section,
         self.log_color_section,
         self.color_scheme_section,
@@ -635,6 +679,7 @@ def build_main_window_ui(self) -> None:
     self.log_page_layout.addWidget(self.log_widget)
     self.log_widget.document().contentsChanged.connect(self.update_log_highlights)
     self.log_search_bar = QtWidgets.QFrame()
+    self.log_search_bar.setObjectName("logSearchBar")
     self.log_search_bar.setStyleSheet(search_bar_stylesheet())
     search_layout = QtWidgets.QHBoxLayout(self.log_search_bar)
     search_layout.setContentsMargins(8, 4, 4, 4)
@@ -695,4 +740,3 @@ def build_main_window_ui(self) -> None:
     self.force_quit_shortcut = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Shift+Q"), self)
     self.force_quit_shortcut.setContext(QtCore.Qt.ShortcutContext.ApplicationShortcut)
     self.force_quit_shortcut.activated.connect(self.force_quit)
-

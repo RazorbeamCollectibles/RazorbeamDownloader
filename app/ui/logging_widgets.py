@@ -112,7 +112,9 @@ class HtmlFormatter(logging.Formatter):
                 (r'(?i:\bincomplete\b)', error_color),
                 (r'(?i:\brejected\b)', error_color),
                 (r'(?i:\bnot found\b)', error_color),
+                (r'(?i:\bfound no manifest\b)', error_color),
                 (r'(?i:\bnot installed\b)', error_color),
+                (r'(?i:JavaScript disabled)', alert_color),
                 (r'\bALERT:', alert_color),
                 (r'(?i:this program does not have permission)', alert_color),
                 (r'(?i:SponsorBlock)', alert_color),
@@ -124,6 +126,7 @@ class HtmlFormatter(logging.Formatter):
                 (r'(?i:\bretrying\b)', alert_color),
                 (r'(?i:\bresuming\b)', alert_color),
                 (r'(?i:shorter than expected)', alert_color),
+                (r'(?i:\[truncated; print log to output for full line\])', alert_color),
                 (r'(?i:\bmove\b)', alert_color),
                 (r'(?i:\bsleep(?:ing)?\b)', alert_color),
                 (r'(?i:\bupdate successful\b)', success_color),
@@ -355,6 +358,8 @@ class LogStringHandler(logging.Handler, QtCore.QObject):
 
     def emit(self, record):
         message = record.getMessage()
+        if message.startswith("RBD_VERBOSE_DETAIL "):
+            return
         if " ETA " in message:
             return
         if re.match(r"^Sleeping \d+(?:\.\d+)? seconds \((?:download|extractor|request)\)$", message):
@@ -428,6 +433,8 @@ class LogTextBrowser(QtWidgets.QTextBrowser):
 
     def contextMenuEvent(self, event):
         menu = self.createStandardContextMenu(event.pos())
+        for action in menu.actions():
+            action.setIcon(QtGui.QIcon())
         url = QtCore.QUrl(self.anchorAt(event.pos()))
         if url.isLocalFile():
             path = os.path.normpath(url.toLocalFile())

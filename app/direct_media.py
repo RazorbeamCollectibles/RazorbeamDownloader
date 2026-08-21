@@ -13,7 +13,7 @@ VIDEO_EXTENSIONS = {"mp4", "webm", "m4v", "mov", "avi", "mkv"}
 def direct_4chan_title(link: str) -> str | None:
     try:
         parsed = urlparse(link)
-        host = parsed.netloc.lower().lstrip("www.")
+        host = parsed.netloc.lower().removeprefix("www.")
         if host != "i.4cdn.org":
             return None
         parts = [part for part in parsed.path.split("/") if part]
@@ -29,7 +29,7 @@ def direct_4chan_title(link: str) -> str | None:
 def youtube_video_id(link: str) -> str | None:
     try:
         parsed = urlparse(link)
-        host = parsed.netloc.lower().lstrip("www.")
+        host = parsed.netloc.lower().removeprefix("www.")
         if host == "youtu.be":
             candidate = parsed.path.strip("/").split("/")[0]
             return candidate or None
@@ -48,7 +48,7 @@ def youtube_video_id(link: str) -> str | None:
 def youtube_image_video_id(link: str) -> str | None:
     try:
         parsed = urlparse(link)
-        host = parsed.netloc.lower().lstrip("www.")
+        host = parsed.netloc.lower().removeprefix("www.")
         if not (host.endswith("ytimg.com") or host.endswith("ggpht.com") or host.endswith("googleusercontent.com")):
             return None
         path_parts = [part for part in parsed.path.split("/") if part]
@@ -67,7 +67,7 @@ def youtube_image_video_id(link: str) -> str | None:
 
 def _site_label_from_url(link: str) -> str:
     try:
-        host = urlparse(link).netloc.lower().lstrip("www.")
+        host = urlparse(link).netloc.lower().removeprefix("www.")
     except Exception:
         host = ""
     if "cdninstagram.com" in host or "instagram.com" in host:
