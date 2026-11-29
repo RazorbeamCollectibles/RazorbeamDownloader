@@ -1,90 +1,117 @@
 from __future__ import annotations
 
 import logging
+import os
 
 from PySide6 import QtCore, QtWidgets
 from app_ui_builder import DownloadTreeItem
 from color_theme import progress_bar_stylesheet
-from network_capture import extract_segmented_streams_from_capture
 
-from utils import ItemRoles
+from utils import ROOT, ItemRoles, save_toml
 
 logger = logging.getLogger(__name__)
 
 
+def normalized_output_directory(path: str) -> str:
+    value = str(path or "").strip()
+    return os.path.normpath(value).replace("/", "\\") if value else ""
+
+
+def _output_directory_identity(path: str) -> str:
+    return normalized_output_directory(path).casefold()
+
+
+def updated_output_directory_history(history, path: str, limit: int = 10) -> list[str]:
+    entries = history if isinstance(history, (list, tuple)) else ()
+    value = normalized_output_directory(path)
+    result = [value] if value else []
+    seen = {_output_directory_identity(value)} if value else set()
+    for entry in entries:
+        entry = normalized_output_directory(entry)
+        key = _output_directory_identity(entry)
+        if not key or key in seen:
+            continue
+        result.append(entry)
+        seen.add(key)
+        if len(result) >= limit:
+            break
+    return result
+
+
+def removed_output_directory_history(history, path: str) -> list[str]:
+    entries = history if isinstance(history, (list, tuple)) else ()
+    wanted = _output_directory_identity(path)
+    return [
+        entry
+        for raw_entry in entries
+        if (entry := normalized_output_directory(raw_entry))
+        and _output_directory_identity(entry) != wanted
+    ][:10]
+
+
 class QueueActionsMixin:
-    def import_network_capture(self):
-        capture_path, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self,
-            "Import network capture",
-            self.le_path.text() or QtCore.QDir.homePath(),
-            "Network captures (*.har *.json *.txt);;All files (*.*)",
+    def remember_output_directory(self, path: str) -> None:
+        general = self.config.setdefault("general", {})
+        path = normalized_output_directory(path)
+        if path:
+            general["path"] = path
+            if self.le_path.text() != path:
+                self.le_path.setText(path)
+        general["output_directory_history"] = updated_output_directory_history(
+            general.get("output_directory_history", []),
+            path,
         )
-        if not capture_path:
-            return
-        try:
-            candidates = extract_segmented_streams_from_capture(capture_path)
-        except Exception as e:
-            logger.error(f"Network capture import failed: {e}")
-            return QtWidgets.QMessageBox.warning(self, "Network Capture", f"Could not import capture:\n{e}")
-        if not candidates:
-            logger.info("Network capture import found no segmented stream candidates.")
-            return QtWidgets.QMessageBox.information(
-                self,
-                "Network Capture",
-                "No segmented stream candidates found in this capture.",
-            )
+        self.refresh_output_directory_history_menu()
 
-        path = self.le_path.text()
-        if not path:
-            return QtWidgets.QMessageBox.information(self, "Application Message", "Required field (Output directory) missing.")
-
-        queued = 0
-        existing_keys = self.active_or_queued_download_keys(include_input=False)
-        for candidate in candidates[:1]:
-            link = candidate.first_chunk_url
-            key = self.canonical_download_key(link)
-            if key in existing_keys:
-                continue
-            if not any(str(name).lower() == "cookie" for name in candidate.headers):
-                logger.info(
-                    "Network capture import warning: Cookie header missing. "
-                    "Sanitized HAR exports may omit the signed session data needed for protected segmented streams."
+    def refresh_output_directory_history_menu(self) -> None:
+        menu = self.output_directory_history_menu
+        menu.clear()
+        history = self.config.get("general", {}).get("output_directory_history", [])
+        for path in history[:10] if isinstance(history, list) else ():
+            action = menu.addAction(str(path))
+            action.setData(str(path))
+            action.setToolTip(str(path))
+            action.triggered.connect(
+                lambda _checked=False, selected=str(path): self.select_output_directory_history(
+                    selected
                 )
-            config = self.config.copy()
-            config["general"] = config["general"].copy()
-            config["general"]["segmented_capture_headers"] = {link: candidate.headers}
-            config_signature = self.download_config_signature(config, self.dd_preset.currentText())
-            item = DownloadTreeItem(self.tw, [link, "-", "", "\u23f3", "-"])
-            pb = QtWidgets.QProgressBar()
-            pb.setStyleSheet(progress_bar_stylesheet())
-            pb.setTextVisible(False)
-            self.tw.setItemWidget(item, 2, pb)
-            [item.setTextAlignment(i, QtCore.Qt.AlignmentFlag.AlignCenter) for i in range(self.tw.columnCount())]
-            item.setData(0, ItemRoles.IdRole, self.index)
-            item.setData(0, ItemRoles.LinkRole, link)
-            item.setData(0, ItemRoles.PathRole, path)
-            item.setData(0, ItemRoles.PresetRole, self.dd_preset.currentText())
-            item.setData(0, ItemRoles.ConfigRole, config)
-            item.setData(0, ItemRoles.ConfigSignatureRole, config_signature)
-            worker = self.create_download_worker(item, config, link, path, self.dd_preset.currentText())
-            kind = "manifest" if candidate.quality == "manifest" else f"{candidate.quality} segmented stream"
-            logger.info(
-                f"Network capture import queued {kind} "
-                f"for selected id {candidate.asset_id}."
             )
-            logger.info(f"Queued download ({self.index}) added {link}")
-            self.queue_worker(self.index, worker, autostart=True)
-            existing_keys.add(key)
-            self.index += 1
-            queued += 1
-        if queued:
-            if self.dependencies_ready:
-                self.schedule_pending_downloads()
-            else:
-                logger.info("Dependency checks still running; capture import queued download(s) will start when checks finish.")
-        else:
-            logger.info("Network capture import found only duplicate stream candidates.")
+        self.pb_path_history.setEnabled(bool(menu.actions()))
+
+    def show_output_directory_history_context_menu(self, position) -> None:
+        source_action = self.output_directory_history_menu.actionAt(position)
+        if source_action is None:
+            return
+        path = str(source_action.data() or source_action.text())
+        context_menu = QtWidgets.QMenu(self.output_directory_history_menu)
+        delete_action = context_menu.addAction("Delete")
+        chosen_action = context_menu.exec(
+            self.output_directory_history_menu.mapToGlobal(position)
+        )
+        if chosen_action is delete_action:
+            self.remove_output_directory_history_entry(path)
+
+    def remove_output_directory_history_entry(self, path: str) -> None:
+        general = self.config.setdefault("general", {})
+        general["output_directory_history"] = removed_output_directory_history(
+            general.get("output_directory_history", []),
+            path,
+        )
+        save_toml(ROOT / "config.toml", self.config)
+        self.refresh_output_directory_history_menu()
+
+    def commit_output_directory(self) -> None:
+        path = normalized_output_directory(self.le_path.text())
+        if not path:
+            return
+        self.le_path.setText(path)
+        self.config.setdefault("general", {})["path"] = path
+        self.remember_output_directory(path)
+        save_toml(ROOT / "config.toml", self.config)
+
+    def select_output_directory_history(self, path: str) -> None:
+        self.le_path.setText(path)
+        self.commit_output_directory()
 
     def button_path(self):
         path = QtWidgets.QFileDialog.getExistingDirectory(
@@ -96,12 +123,15 @@ class QueueActionsMixin:
 
         if path:
             self.le_path.setText(path)
+            self.commit_output_directory()
 
     def button_add(self):
         missing = []
         preset = self.dd_preset.currentText()
         links = self.te_link.toPlainText().strip()
         path = self.le_path.text()
+        if path:
+            self.commit_output_directory()
 
         if self.is_instagram_source_blob(links):
             logger.info("Instagram page source was pasted. Browser cookies are required for private Instagram media.")
@@ -169,6 +199,11 @@ class QueueActionsMixin:
                 config = config.copy()
                 config["general"] = config["general"].copy()
                 config["general"]["4chan_thread_media"] = media_choice
+            if self.is_archive_catalog_link(link):
+                config = self.prepare_archive_config(link)
+                if config is None:
+                    logger.info(f"Cancelled Archive.org selection: {link}")
+                    continue
             config_signature = self.download_config_signature(config, preset)
             if self.completed_download_blocks_requeue(key, config_signature):
                 self.log_duplicate_youtube_skip(link)

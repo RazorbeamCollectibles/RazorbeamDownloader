@@ -10,9 +10,11 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from color_theme import halted_progress_bar_stylesheet, progress_bar_stylesheet, reset_colors, sync_active_colors, ui_color
 from color_schemes import ColorSchemesDialog, ensure_default_scheme
-from exhentai_passport import sync_exhentai_passport_cookie_file
 from runtime_support import BROWSE_COOKIE_BROWSER_VALUE, infer_cookie_browser_from_exe
 from sponsorblock import DEFAULT_CATEGORIES as SPONSORBLOCK_DEFAULT_CATEGORIES
+from tv_movies import ensure_tv_movies_config
+from youtube_pipeline import ensure_youtube_config
+from subtitle_options import ASK_SUBTITLE_LANGUAGE, set_subtitle_language_combo
 from utils import COOKIES_DIR, RESOURCE_ROOT, ROOT, ItemRoles, TreeColumn, ensure_python_deps_path, load_toml, save_toml, saved_file_identity
 
 logger = logging.getLogger(__name__)
@@ -89,12 +91,44 @@ class AppStateMixin:
         self.toggle_ontop(self.cb_ontop.isChecked())
 
     def save_config(self):
+        self.remember_output_directory(self.le_path.text())
+        self.config["general"]["experimental_intro_trim"] = self.cb_experimental_intro_trim.isChecked()
+        self.config["general"]["experimental_intro_trim_margin_ms"] = (
+            self.dd_experimental_intro_trim_margin.currentData() or 500
+        )
         self.config["general"]["current_preset"] = self.dd_preset.currentIndex()
         self.config["general"]["path"] = self.le_path.text()
         self.config["general"]["autostart"] = self.cb_autostart.isChecked()
+        self.config["general"]["batch_download_folders"] = self.cb_batch_download_folders.isChecked()
         self.config["general"]["extract_clipboard_urls"] = self.cb_extract_clipboard_urls.isChecked()
         self.config["general"]["shutdown_after"] = self.cb_shutdown.isChecked()
         self.config["general"]["run_on_startup"] = self.cb_run_on_startup.isChecked()
+        from catalog import ensure_catalog_config
+
+        catalog = ensure_catalog_config(self.config)
+        catalog["enabled"] = self.cb_enable_catalog.isChecked()
+        catalog["blur_sensitive_entries_by_default"] = (
+            self.cb_catalog_blur_sensitive_default.isChecked()
+        )
+        catalog["double_click_social_full_post"] = (
+            self.cb_catalog_double_click_full_post.isChecked()
+        )
+        self.config["general"].pop("show_archive_org_catalog_shortcut", None)
+        self.config["general"]["article_dark_mode"] = self.cb_article_dark_mode.isChecked()
+        self.config["general"]["article_embed_social_media"] = self.cb_article_embed_social_media.isChecked()
+        self.config["general"]["article_download_social_media"] = self.cb_article_download_social_media.isChecked()
+        self.config["general"]["suno_watermark"] = self.cb_suno_watermark.isChecked()
+        self.config["general"]["suno_skip_ai_art"] = self.cb_suno_skip_ai_art.isChecked()
+        self.config["general"]["suno_retry_songs"] = self.cb_suno_retry_songs.isChecked()
+        self.config["general"]["suno_double_click_play"] = self.cb_suno_double_click_play.isChecked()
+        self.config["general"].pop("article_embed_twitter_media", None)
+        self.config["general"].pop("article_download_twitter_media", None)
+        self.config["general"]["suppress_article_oversize_warning"] = (
+            self.cb_suppress_article_oversize_warning.isChecked()
+        )
+        self.config["general"]["suppress_article_count_warning"] = (
+            self.cb_suppress_article_count_warning.isChecked()
+        )
         remember_window_position = self.cb_remember_window_position.isChecked()
         self.config["general"]["remember_window_position"] = remember_window_position
         if remember_window_position:
@@ -110,6 +144,7 @@ class AppStateMixin:
         self.config["general"]["instagram_social_filename"] = self.cb_instagram_social_filename.isChecked()
         self.config["general"]["twitter_social_filename"] = self.cb_twitter_social_filename.isChecked()
         self.config["general"]["sadpanda_disable_date"] = self.cb_sadpanda_disable_date.isChecked()
+        self.config["general"]["archive_org_disable_date"] = self.cb_archive_org_disable_date.isChecked()
         self.config["general"]["filename_character_limit"] = max(25, min(180, int(self.sb_filename_character_limit.value())))
         self.config["general"]["4chan_only_filename"] = self.cb_4chan_filename.isChecked()
         self.config["general"]["4chan_utc_filenames"] = self.cb_4chan_utc_filename.isChecked()
@@ -122,6 +157,7 @@ class AppStateMixin:
         self.config["general"]["booru_download_option"] = self.dd_booru_download_option.currentData() or ""
         self.config["general"]["pull_cookies_on_launch"] = self.cb_pull_cookies.isChecked()
         self.config["general"]["use_today_date"] = self.rb_today.isChecked()
+        self.config["general"]["youtube_timestamp_thumbnail"] = self.cb_youtube_timestamp_thumbnail.isChecked()
         self.config["general"]["youtube_thumbnail_option"] = self.dd_youtube_thumbnail.currentData() or "uploader"
         sponsor_mode = self.dd_sponsorblock.currentData() or "disabled"
         self.config["general"]["sponsorblock_mode"] = sponsor_mode
@@ -134,12 +170,44 @@ class AppStateMixin:
         self.config["general"]["date_format"] = self.dd_date.currentIndex()
         self.config["general"]["col_ratios"] = self.current_column_ratios()
         self.config["general"]["last_browser_dir"] = self.last_browser_dir
+        tv_movies = ensure_tv_movies_config(self.config)
+        tv_movies["episode_detection"] = self.cb_episode_detection.isChecked()
+        tv_movies["retrieve_subtitles"] = self.cb_retrieve_subtitles.isChecked()
+        tv_movies["subtitle_language"] = (
+            self.dd_tv_movie_subtitle_language.currentData() or ASK_SUBTITLE_LANGUAGE
+        )
+        youtube = ensure_youtube_config(self.config)
+        youtube["download_full_playlist_from_url"] = self.cb_youtube_download_full_playlist.isChecked()
+        youtube["retrieve_subtitles"] = self.cb_youtube_retrieve_subtitles.isChecked()
+        youtube["subtitle_language"] = (
+            self.dd_youtube_subtitle_language.currentData() or ASK_SUBTITLE_LANGUAGE
+        )
         save_toml(ROOT / "config.toml", self.config)
 
     def update_color_controls(self):
         for section, controls in self.color_controls.items():
             for key, control in controls.items():
                 control.set_color(self.config["colors"][section][key], emit=False)
+
+    def on_youtube_retrieve_subtitles_toggled(self, checked: bool) -> None:
+        table = ensure_youtube_config(self.config)
+        table["retrieve_subtitles"] = bool(checked)
+        save_toml(ROOT / "config.toml", self.config)
+        self.reset_last_clipboard()
+
+    def on_youtube_download_full_playlist_toggled(self, checked: bool) -> None:
+        table = ensure_youtube_config(self.config)
+        table["download_full_playlist_from_url"] = bool(checked)
+        save_toml(ROOT / "config.toml", self.config)
+        self.reset_last_clipboard()
+
+    def on_youtube_subtitle_language_changed(self, _index: int = -1) -> None:
+        table = ensure_youtube_config(self.config)
+        table["subtitle_language"] = (
+            self.dd_youtube_subtitle_language.currentData() or ASK_SUBTITLE_LANGUAGE
+        )
+        save_toml(ROOT / "config.toml", self.config)
+        self.reset_last_clipboard()
 
     def on_color_changed(self, section, key, value):
         self.config["colors"][section][key] = value
@@ -206,9 +274,41 @@ class AppStateMixin:
             if widget is self.log_widget or self.log_widget.isAncestorOf(widget):
                 continue
             widget.setFont(font)
+        self.update_output_directory_history_button_size()
         self.update_bottom_action_button_sizes()
         self.log_widget.setFont(QtGui.QFont("Consolas", self.log_font_size))
         QtCore.QTimer.singleShot(0, self.apply_column_ratios)
+
+    def update_output_directory_history_button_size(self):
+        button = getattr(self, "pb_path_history", None)
+        browse = getattr(self, "pb_path", None)
+        if button is None or browse is None:
+            return
+
+        browse.ensurePolished()
+        button.ensurePolished()
+        if not button.property("rbHistoryIconCropped"):
+            pixmap = button.icon().pixmap(button.iconSize())
+            if not pixmap.isNull():
+                mask = pixmap.mask()
+                bounds = (
+                    QtGui.QRegion(mask).boundingRect()
+                    if not mask.isNull()
+                    else pixmap.rect()
+                )
+                if bounds.isValid() and not bounds.isEmpty():
+                    cropped = pixmap.copy(bounds)
+                    ratio = max(1.0, float(cropped.devicePixelRatio()))
+                    icon_size = QtCore.QSize(
+                        max(1, round(cropped.width() / ratio)),
+                        max(1, round(cropped.height() / ratio)),
+                    )
+                    button.setIcon(QtGui.QIcon(cropped))
+                    button.setIconSize(icon_size)
+            button.setProperty("rbHistoryIconCropped", True)
+
+        browse_hint = browse.sizeHint()
+        button.setFixedSize(browse_hint.height(), browse_hint.height())
 
     def update_bottom_action_button_sizes(self):
         buttons = getattr(self, "bottom_action_buttons", ())
@@ -216,6 +316,9 @@ class AppStateMixin:
             return
         width = max(128, *(button.sizeHint().width() + 18 for button in buttons))
         height = max(30, *(button.sizeHint().height() + 8 for button in buttons))
+        spacer = getattr(self, "bottom_action_spacer", None)
+        if spacer is not None:
+            spacer.setFixedSize(1, height)
         for button in buttons:
             button.setMinimumSize(width, height)
             button.setMaximumWidth(width)
@@ -459,6 +562,8 @@ class AppStateMixin:
                     QtCore.QMetaObject.invokeMethod(self.label, "setText", QtCore.Qt.ConnectionType.QueuedConnection, QtCore.Q_ARG(str, "✔"))
                     QtCore.QMetaObject.invokeMethod(self.label, "setStyleSheet", QtCore.Qt.ConnectionType.QueuedConnection, QtCore.Q_ARG(str, f"color: {ui_color('success')};"))
                     logger.info(f"Successfully extracted cookies from {self.browser_name} to {cookie_path}")
+                    from exhentai_passport import sync_exhentai_passport_cookie_file
+
                     passport_result = sync_exhentai_passport_cookie_file(cookie_path)
                     if passport_result.changed:
                         logger.info(passport_result.message)
@@ -519,17 +624,100 @@ class AppStateMixin:
 
         update_ytdlp = self.config["general"].get("update_ytdlp")
         self.config["general"]["update_ytdlp"] = False if update_ytdlp is None else update_ytdlp
+        tv_movies = ensure_tv_movies_config(self.config)
+        youtube = ensure_youtube_config(self.config)
         sync_active_colors(self.config)
         ensure_default_scheme()
         self.update_color_controls()
         self.apply_color_theme()
 
+        self.cb_experimental_intro_trim.setChecked(
+            self.config["general"].get("experimental_intro_trim", False)
+        )
+        intro_margin = self.config["general"].get("experimental_intro_trim_margin_ms", 500)
+        intro_margin_index = self.dd_experimental_intro_trim_margin.findData(intro_margin)
+        self.dd_experimental_intro_trim_margin.setCurrentIndex(
+            intro_margin_index if intro_margin_index >= 0 else 1
+        )
+        self.apply_experimental_intro_trim_state()
         self.cb_autostart.setChecked(self.config["general"].get("autostart", False))
+        self.cb_batch_download_folders.setChecked(
+            self.config["general"].get("batch_download_folders", False)
+        )
         self.cb_extract_clipboard_urls.setChecked(self.config["general"].get("extract_clipboard_urls", False))
         self.cb_shutdown.setChecked(self.config["general"].get("shutdown_after", False))
         run_on_startup = self.config["general"].get("run_on_startup", False)
         self.startup_run_on_startup_requested = run_on_startup
         self.cb_run_on_startup.setChecked(run_on_startup)
+        from catalog import ensure_catalog_config, has_catalogs
+
+        raw_catalog = self.config.get("catalog")
+        had_catalog_enabled = isinstance(raw_catalog, dict) and "enabled" in raw_catalog
+        legacy_catalog_enabled = bool(
+            self.config["general"].pop("show_archive_org_catalog_shortcut", False)
+        )
+        catalog = ensure_catalog_config(self.config)
+        if not had_catalog_enabled and (legacy_catalog_enabled or has_catalogs()):
+            catalog["enabled"] = True
+        self.cb_enable_catalog.setChecked(bool(catalog.get("enabled")))
+        self.cb_catalog_blur_sensitive_default.setChecked(
+            bool(catalog.get("blur_sensitive_entries_by_default", False))
+        )
+        self.cb_catalog_double_click_full_post.setChecked(
+            bool(catalog.get("double_click_social_full_post", True))
+        )
+        self.pb_catalog.setVisible(bool(catalog.get("enabled") and has_catalogs()))
+        self.refresh_catalog_option_sections()
+        self.cb_episode_detection.setChecked(bool(tv_movies.get("episode_detection", False)))
+        self.cb_retrieve_subtitles.setChecked(bool(tv_movies.get("retrieve_subtitles", False)))
+        set_subtitle_language_combo(
+            self.dd_tv_movie_subtitle_language,
+            str(tv_movies.get("subtitle_language") or ASK_SUBTITLE_LANGUAGE),
+        )
+        self.cb_youtube_retrieve_subtitles.setChecked(
+            bool(youtube.get("retrieve_subtitles", False))
+        )
+        self.cb_youtube_download_full_playlist.setChecked(
+            bool(youtube.get("download_full_playlist_from_url", False))
+        )
+        set_subtitle_language_combo(
+            self.dd_youtube_subtitle_language,
+            str(youtube.get("subtitle_language") or ASK_SUBTITLE_LANGUAGE),
+        )
+        self.tv_movie_filename_options.refresh_from_config()
+        self.sync_episode_detection_controls()
+        self.cb_article_dark_mode.setChecked(self.config["general"].get("article_dark_mode", False))
+        self.cb_article_embed_social_media.setChecked(
+            self.config["general"].get(
+                "article_embed_social_media",
+                self.config["general"].get("article_embed_twitter_media", False),
+            )
+        )
+        self.cb_article_download_social_media.setChecked(
+            self.config["general"].get(
+                "article_download_social_media",
+                self.config["general"].get("article_download_twitter_media", False),
+            )
+        )
+        self.update_bounded_article_content_labels()
+        self.cb_suno_watermark.setChecked(
+            self.config["general"].get("suno_watermark", True)
+        )
+        self.cb_suno_skip_ai_art.setChecked(
+            self.config["general"].get("suno_skip_ai_art", False)
+        )
+        self.cb_suno_double_click_play.setChecked(
+            self.config["general"].get("suno_double_click_play", False)
+        )
+        self.cb_suno_retry_songs.setChecked(
+            self.config["general"].get("suno_retry_songs", False)
+        )
+        self.cb_suppress_article_oversize_warning.setChecked(
+            self.config["general"].get("suppress_article_oversize_warning", False)
+        )
+        self.cb_suppress_article_count_warning.setChecked(
+            self.config["general"].get("suppress_article_count_warning", False)
+        )
 
         self.dd_preset.addItems(self.config["presets"].keys())
         self.dd_preset.setCurrentIndex(self.config["general"].get("current_preset", 0))
@@ -544,9 +732,11 @@ class AppStateMixin:
         self.dd_filesize_format.setCurrentIndex(filesize_idx if filesize_idx >= 0 else 0)
         self.sb_default_sleep.setValue(float(self.config["general"].get("default_sleep_seconds", 1.25) or 0.0))
         self.cb_utc_filename.setChecked(self.config["general"].get("utc_filenames_only", False))
+        self.apply_global_utc_filename_override(self.cb_utc_filename.isChecked())
         self.cb_instagram_social_filename.setChecked(self.config["general"].get("instagram_social_filename", True))
         self.cb_twitter_social_filename.setChecked(self.config["general"].get("twitter_social_filename", True))
         self.cb_sadpanda_disable_date.setChecked(self.config["general"].get("sadpanda_disable_date", False))
+        self.cb_archive_org_disable_date.setChecked(self.config["general"].get("archive_org_disable_date", False))
         filename_character_limit = self.config["general"].get("filename_character_limit", 100)
         try:
             filename_character_limit = int(filename_character_limit)
@@ -567,6 +757,12 @@ class AppStateMixin:
         self.cb_pull_cookies.setChecked(self.config["general"].get("pull_cookies_on_launch", False))
         self.rb_today.setChecked(self.config["general"].get("use_today_date", True))
         self.rb_upload.setChecked(not self.config["general"].get("use_today_date", True))
+        self.cb_youtube_timestamp_thumbnail.setChecked(
+            bool(self.config["general"].get("youtube_timestamp_thumbnail", False))
+        )
+        self.on_youtube_timestamp_thumbnail_toggled(
+            self.cb_youtube_timestamp_thumbnail.isChecked()
+        )
         thumbnail_mode = self.config["general"].get("youtube_thumbnail_option", "uploader")
         if thumbnail_mode not in {"uploader", "community"}:
             thumbnail_mode = "uploader"
@@ -647,6 +843,7 @@ class AppStateMixin:
             path = QtCore.QStandardPaths.writableLocation(QtCore.QStandardPaths.StandardLocation.DesktopLocation)
             self.config["general"]["path"] = path
         self.le_path.setText(path)
+        self.remember_output_directory(path)
         self.last_browser_dir = self.config["general"].get("last_browser_dir", "C:\\Program Files")
 
         # Auto-pull cookies on startup if enabled
@@ -661,6 +858,9 @@ class AppStateMixin:
             logger.error("Download workers are still releasing open files. Close request deferred.")
             event.ignore()
             return
+        if not self.application_update_allows_close():
+            event.ignore()
+            return
         if getattr(self, "dep_worker", None) and self.dep_worker.isRunning():
             logger.info("Waiting for dependency worker to terminate...")
             stop = getattr(self.dep_worker, "stop", None)
@@ -672,6 +872,9 @@ class AppStateMixin:
 
         self.save_config()
         event.accept()
+        application = QtWidgets.QApplication.instance()
+        if application is not None:
+            QtCore.QTimer.singleShot(0, application.quit)
 
     def on_dl_progress(self, item: QtWidgets.QTreeWidgetItem, emit_data):
         try:
@@ -684,6 +887,7 @@ class AppStateMixin:
                         ItemRoles.SavedFileIdentitiesRole,
                         {str(path): saved_file_identity(path) for path in update},
                     )
+                    item.setData(0, ItemRoles.MissingFilesRole, [])
                     continue
                 if index == ItemRoles.HandoffTargetRole:
                     item.setData(0, ItemRoles.HandoffTargetRole, update)
@@ -699,12 +903,21 @@ class AppStateMixin:
                             else progress_bar_stylesheet()
                         )
                     continue
+                if index == ItemRoles.PreviewReplacementRole:
+                    item.setData(0, ItemRoles.PreviewReplacementRole, update)
+                    continue
                 if isinstance(index, int) and index >= self.tw.columnCount():
                     continue
                 if index == TreeColumn.TITLE:
                     update = item.data(0, ItemRoles.LinkRole) or update
                 if index != 2:
-                    item.setText(index, update)
+                    displayed_update = (
+                        "\u2b06\ufe0f"
+                        if index == TreeColumn.STATUS
+                        and item.data(0, ItemRoles.ArticleMediaParentRole) is not None
+                        else update
+                    )
+                    item.setText(index, displayed_update)
                     if index == TreeColumn.STATUS:
                         halted = str(update) not in ("\u23f3", "\u2705", "Finished")
                         item.setData(0, ItemRoles.HaltedProgressRole, halted)

@@ -12,6 +12,7 @@ build/
 develop-eggs/
 dist/
 downloads/
+/gallery-dl/
 eggs/
 .eggs/
 lib/
@@ -140,3 +141,8 @@ dependencies/
 color_schemes/
 *.part
 segmented_downloader/
+.ruff_cache/
+*.pid
+*.dmp
+*.har
+cookies*.txt

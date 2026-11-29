@@ -1,0 +1,49 @@
+Razorbeam Downloader - TV / Movies / Anime integration
+======================================================
+
+Metadata services
+-----------------
+Episode Detection can query the public TVmaze API, FM-DB, and the
+Wikipedia/Wikidata APIs. RBD does not bundle those services or their data.
+
+TVmaze API: https://www.tvmaze.com/api
+FM-DB: https://github.com/SpEcHiDe/IMDbOT
+MediaWiki API: https://www.mediawiki.org/wiki/API:Main_page
+Wikidata API: https://www.wikidata.org/wiki/Wikidata:Data_access
+
+OpenSubtitles
+-------------
+RBD can use the OpenSubtitles REST API when a user supplies an API Consumer
+key. Anonymous downloads remain subject to OpenSubtitles quotas and policies.
+
+OpenSubtitles API: https://opensubtitles.stoplight.io/
+
+Gestdown / AddictedProxy
+------------------------
+RBD uses the public Gestdown REST API as a keyless TV-episode subtitle
+fallback. The server implementation is open source under GPL-3.0.
+
+API documentation: https://gestdown.readme.io/reference
+Source: https://github.com/Belphemur/AddictedProxy
+
+Subdivx retriever reference
+---------------------------
+RBD's final Spanish-language fallback was informed by the public subtitle
+retriever project below. RBD does not bundle that project or execute its code.
+
+Reference: https://github.com/mpeterson/subdivx.com-subtitle-retriever
+
+Mutagen
+-------
+RBD uses Mutagen as an optional/runtime metadata-writing dependency for
+MP4/M4V/MOV tagging in Episode Detection.
+
+Mutagen is licensed GPL-2.0-or-later:
+https://github.com/quodlibet/mutagen
+
+FFmpeg
+------
+RBD invokes the installed/runtime FFmpeg executable to embed text subtitle
+tracks into MP4 files without re-encoding video or audio.
+
+FFmpeg: https://ffmpeg.org/

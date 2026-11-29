@@ -8,7 +8,7 @@ from urllib.parse import quote, urlparse, urlunparse
 def extraction_url(link: str) -> str:
     try:
         parsed = urlparse(link)
-        host = parsed.netloc.lower().lstrip("www.")
+        host = parsed.netloc.lower().removeprefix("www.")
         if host != "instagram.com":
             return link
         path = re.sub(r"^/reels/", "/reel/", parsed.path, flags=re.I)
@@ -20,17 +20,7 @@ def extraction_url(link: str) -> str:
 def is_reel_url(link: str) -> bool:
     try:
         parsed = urlparse(extraction_url(link))
-        return parsed.netloc.lower().lstrip("www.") == "instagram.com" and parsed.path.lower().startswith("/reel/")
-    except Exception:
-        return False
-
-
-def is_post_url(link: str) -> bool:
-    try:
-        parsed = urlparse(extraction_url(link))
-        if parsed.netloc.lower().lstrip("www.") != "instagram.com":
-            return False
-        return parsed.path.lower().startswith(("/p/", "/reel/", "/tv/"))
+        return parsed.netloc.lower().removeprefix("www.") == "instagram.com" and parsed.path.lower().startswith("/reel/")
     except Exception:
         return False
 
@@ -38,7 +28,7 @@ def is_post_url(link: str) -> bool:
 def is_highlight_url(link: str) -> bool:
     try:
         parsed = urlparse(extraction_url(link))
-        return parsed.netloc.lower().lstrip("www.") == "instagram.com" and parsed.path.lower().startswith("/stories/highlights/")
+        return parsed.netloc.lower().removeprefix("www.") == "instagram.com" and parsed.path.lower().startswith("/stories/highlights/")
     except Exception:
         return False
 
@@ -46,7 +36,7 @@ def is_highlight_url(link: str) -> bool:
 def is_profile_url(link: str) -> bool:
     try:
         parsed = urlparse(extraction_url(link))
-        if parsed.netloc.lower().lstrip("www.") != "instagram.com":
+        if parsed.netloc.lower().removeprefix("www.") != "instagram.com":
             return False
         parts = [part for part in parsed.path.strip("/").split("/") if part]
         if len(parts) != 1:
@@ -283,50 +273,68 @@ def privacy_status(link: str) -> bool | None:
     return None
 
 
-def count_media_from_url(link: str) -> int | None:
-    try:
-        import requests
+def discover_profile_post_urls(worker) -> list[str]:
+    """Discover profile permalinks without the username lookup API."""
+    from http.cookies import SimpleCookie
+    from http_client import browser_cookie_header
+    from playwright.sync_api import sync_playwright
 
-        url = extraction_url(link).rstrip("/") + "/?__a=1&__d=dis"
-        headers = {
-            "User-Agent": "Mozilla/5.0 Razorbeam Downloader/1.0",
-            "Accept": "application/json,text/html;q=0.9,*/*;q=0.8",
-            "Referer": link,
-        }
-        response = requests.get(url, headers=headers, timeout=8)
-        response.raise_for_status()
-        data = response.json()
+    header, _ = browser_cookie_header(worker.config, worker.link, worker_id=worker.id,
+                                      purpose="Instagram profile discovery")
+    found = dict.fromkeys([])
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(channel="chrome", headless=True)
+        try:
+            context = browser.new_context()
+            cookies = SimpleCookie()
+            cookies.load(header or "")
+            context.add_cookies([
+                {"name": name, "value": value.value, "url": "https://www.instagram.com/"}
+                for name, value in cookies.items()
+            ])
+            page = context.new_page()
+            response = page.goto(worker.link, wait_until="domcontentloaded", timeout=45000)
+            if response is not None and response.status >= 400:
+                raise RuntimeError(f"Instagram profile page returned HTTP {response.status}")
+            stable = 0
+            for _ in range(200):
+                if worker._stop:
+                    break
+                page.wait_for_timeout(1000)
+                before = len(found)
+                current_path = urlparse(page.url).path.casefold()
+                if any(part in current_path for part in ("/accounts/login", "/challenge", "/checkpoint")):
+                    raise RuntimeError("Instagram requires login or account verification in the imported session")
+                for href in page.locator('a[href]').evaluate_all(
+                    "nodes => nodes.map(node => node.getAttribute('href'))"
+                ):
+                    match = re.fullmatch(r"/(p|reel|tv)/([A-Za-z0-9_-]+)/?(?:\?.*)?", href or "")
+                    if match:
+                        found[f"https://www.instagram.com/{match[1]}/{match[2]}/"] = None
+                stable = stable + 1 if len(found) == before else 0
+                if stable >= 8:
+                    break
+                page.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)")
+            if not found and not worker._stop:
+                visible = page.locator("body").inner_text(timeout=5000).casefold()
+                if "this account is private" in visible:
+                    raise RuntimeError("Instagram profile is private for the imported session")
+                if "log in" in visible or "sign up" in visible:
+                    raise RuntimeError("Instagram returned a login wall; imported cookies did not expose profile posts")
+                raise RuntimeError("Instagram rendered no accessible post links; profile discovery remains unavailable")
+        finally:
+            browser.close()
+    return list(found)
+
+
+def count_media_from_url(link: str) -> int | None:
+    """Return a safe count without calling Instagram's retired JSON endpoint."""
+    try:
+        path = urlparse(extraction_url(link)).path.casefold().rstrip("/")
     except Exception:
         return None
-
-    seen = set()
-
-    def walk(obj):
-        if isinstance(obj, dict):
-            shortcode = obj.get("shortcode") or obj.get("id")
-            typename = str(obj.get("__typename") or obj.get("typename") or "").lower()
-            if shortcode and ("image" in typename or "video" in typename or obj.get("display_url") or obj.get("video_url")):
-                seen.add(str(shortcode))
-            for key in ("edge_sidecar_to_children", "edge_sidecar_to_children.edges"):
-                cur = obj
-                for part in key.split("."):
-                    if isinstance(cur, dict):
-                        cur = cur.get(part)
-                    else:
-                        cur = None
-                        break
-                if isinstance(cur, list):
-                    for entry in cur:
-                        node = entry.get("node") if isinstance(entry, dict) else entry
-                        if isinstance(node, dict):
-                            node_id = node.get("shortcode") or node.get("id") or node.get("display_url") or node.get("video_url")
-                            if node_id:
-                                seen.add(str(node_id))
-            for value in obj.values():
-                walk(value)
-        elif isinstance(obj, list):
-            for item in obj:
-                walk(item)
-
-    walk(data)
-    return len(seen) or None
+    if re.match(r"^/(?:reels?|tv)/[^/]+$", path):
+        return 1
+    # A /p/ post may be a carousel. gallery-dl supplies the real component
+    # count while it runs, so avoid displaying a false total here.
+    return None

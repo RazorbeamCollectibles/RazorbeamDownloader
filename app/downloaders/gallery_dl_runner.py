@@ -31,7 +31,6 @@ from instagram import discover_profile_highlight_urls as discover_instagram_prof
 from instagram import extraction_url as instagram_extraction_url
 from instagram import is_highlight_url as is_instagram_highlight_url
 from instagram import is_profile_url as is_instagram_profile_url
-from instagram import is_reel_url as is_instagram_reel_url
 from instagram import privacy_status as instagram_privacy_status
 from output_leases import CATBOX_TRANSFERS, catbox_url_key
 from utils import TreeColumn
@@ -53,6 +52,38 @@ def _snapshot_existing_output_files(directory: str | Path) -> set[Path]:
         return existing
     except OSError:
         return set()
+
+
+def _remove_untracked_duplicate_outputs(
+    directory: str | Path,
+    initial_files: set[Path],
+    tracked_files: list[Path],
+    *,
+    worker_id: int,
+) -> int:
+    """Remove late gallery outputs only when an identical tracked or pre-existing file exists."""
+    root = Path(directory)
+    known = set(initial_files)
+    for path in tracked_files:
+        try:
+            known.add(Path(path).resolve())
+        except OSError:
+            known.add(Path(path).absolute())
+
+    candidates = []
+    try:
+        paths = list(root.iterdir())
+    except OSError:
+        return 0
+    for path in paths:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path.absolute()
+        if resolved in known or not path.is_file() or path.name.endswith(".part"):
+            continue
+        candidates.append(path)
+    return remove_duplicate_gallery_files_against_directory(candidates, worker_id=worker_id)
 
 
 def _normalize_windows_path(path_text: str) -> Path:
@@ -116,7 +147,6 @@ def fallback_gallery_dl(worker, logger, gallery_lock) -> bool:
     self = worker
     """Download images/videos via gallery-dl."""
     try:
-        import gallery_dl
         from gallery_dl import config as gdl_config, job as gdl_job
     except ImportError:
         logger.error(
@@ -189,7 +219,8 @@ def fallback_gallery_dl(worker, logger, gallery_lock) -> bool:
             total_expected = count_instagram_media_from_url(self.link)
         else:
             total_expected = None
-        gallery_state = GalleryRunState(_snapshot_existing_output_files(self.path))
+        initial_output_files = _snapshot_existing_output_files(self.path)
+        gallery_state = GalleryRunState(initial_output_files)
         instagram_path = urlparse(instagram_extraction_url(self.link)).path.lower().rstrip("/")
         is_instagram_collection = is_instagram and not (
             instagram_path.startswith("/p/")
@@ -232,6 +263,33 @@ def fallback_gallery_dl(worker, logger, gallery_lock) -> bool:
                 primary_error = e
                 logger.info(f"Download ({self.id}) Instagram profile extraction did not complete; checking highlights.")
 
+            if instagram_profile and not gallery_state.downloaded and not self._stop:
+                logger.info(f"Download ({self.id}) Instagram REST feed returned no media; trying GraphQL profile extraction.")
+                gdl_config.set(("extractor", "instagram"), "api", "graphql")
+                try:
+                    graphql_job = create_tracking_job(gdl_job.DownloadJob, extraction_link, tracking_context)
+                    graphql_job.run()
+                except Exception as exc:
+                    if not self._stop:
+                        logger.info(f"Download ({self.id}) Instagram GraphQL extraction failed: {exc}")
+                finally:
+                    gdl_config.set(("extractor", "instagram"), "api", "rest")
+
+            if instagram_profile and not gallery_state.downloaded and not self._stop:
+                from instagram import discover_profile_post_urls
+
+                logger.info(f"Download ({self.id}) Instagram profile lookup failed; discovering posts in Chromium.")
+                try:
+                    post_urls = discover_profile_post_urls(self)
+                    logger.info(f"Download ({self.id}) Instagram browser discovery returned {len(post_urls)} post(s).")
+                    for post_url in post_urls:
+                        if self._stop:
+                            break
+                        post_job = create_tracking_job(gdl_job.DownloadJob, post_url, tracking_context)
+                        post_job.run()
+                except Exception as exc:
+                    logger.info(f"Download ({self.id}) Instagram browser discovery unavailable: {exc}")
+
             if instagram_profile and not self._stop:
                 logger.info(f"Download ({self.id}) Checking Instagram profile highlights.")
                 highlight_urls = discover_instagram_profile_highlight_urls(
@@ -254,6 +312,14 @@ def fallback_gallery_dl(worker, logger, gallery_lock) -> bool:
                             logger.info(f"Download ({self.id}) Instagram highlight extraction failed: {e}")
                 else:
                     logger.info(f"Download ({self.id}) Instagram profile highlights detected: 0.")
+
+        if is_twitter:
+            _remove_untracked_duplicate_outputs(
+                self.path,
+                initial_output_files,
+                gallery_state.current_created_files(),
+                worker_id=self.id,
+            )
 
         if primary_error and not gallery_state.downloaded and not self._stop:
             raise primary_error
@@ -290,7 +356,7 @@ def fallback_gallery_dl(worker, logger, gallery_lock) -> bool:
                 successful_files = self._convert_twitter_gif_files(successful_files)
                 count = len([path for path in successful_files if path.is_file()])
                 if count <= 0:
-                    logger.error(f"Download ({self.id}) Twitter GIF conversion did not create a downloadable file.")
+                    logger.error(f"Download ({self.id}) Twitter/X GIF conversion did not create a downloadable file.")
                     self.signals.progress.emit(self.item, [
                         (TreeColumn.STATUS, "❌"),
                     ])

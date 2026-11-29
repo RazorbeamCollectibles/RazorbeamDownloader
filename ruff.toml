@@ -1,0 +1,5 @@
+[lint.per-file-ignores]
+"app/app.py" = ["E402"]
+"app/worker.py" = ["E402"]
+"scripts/smoke_suno_live.py" = ["E402"]
+"scripts/smoke_suno_windows_tags.py" = ["E402"]

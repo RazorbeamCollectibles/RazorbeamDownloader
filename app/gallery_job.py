@@ -3,7 +3,14 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from direct_media import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
-from downloaders.filename import format_file_size, sanitize_filename_core, strip_emojis
+from downloaders.filename import (
+    filename_character_limit,
+    format_file_size,
+    normalize_output_filename,
+    sanitize_filename_core,
+    strip_emojis,
+    strip_twitter_shortlinks,
+)
 from filename_rules import basic_utc_filename
 from gallery_files import files_match_md5, find_existing_duplicate_by_md5
 from gallery_images import convert_webp_to_jpg
@@ -73,7 +80,7 @@ def create_tracking_job(download_job_cls, extraction_link: str, context: Gallery
                     if catbox_lease:
                         catbox_lease.release()
                     return
-                _capture_site_metadata(context, kwdict, ext)
+                _capture_site_metadata(context, kwdict, ext, url)
             elif _filtered_batch_without_metadata(context):
                 if catbox_lease:
                     catbox_lease.release()
@@ -86,6 +93,11 @@ def create_tracking_job(download_job_cls, extraction_link: str, context: Gallery
             try:
                 result = super().handle_url(url, kwdict)
                 path = _current_pathfmt_path(self) or planned_path or Path("")
+                if path and path.is_file():
+                    path = normalize_output_filename(
+                        path,
+                        worker.config.get("general", {}),
+                    )
                 record_path = path
                 record_existed_before = existed_before
                 duplicate_path = (
@@ -94,12 +106,19 @@ def create_tracking_job(download_job_cls, extraction_link: str, context: Gallery
                     else None
                 )
                 if duplicate_path:
-                    try:
-                        path.unlink()
-                    except OSError:
-                        pass
+                    if (
+                        context.flags.is_twitter
+                        and planned_path
+                        and _same_path(path, planned_path)
+                    ):
+                        record_path = _adopt_twitter_planned_filename(path, duplicate_path)
+                    else:
+                        try:
+                            path.unlink()
+                        except OSError:
+                            pass
+                        record_path = duplicate_path
                     worker._skip_next_gallery_sleep = True
-                    record_path = duplicate_path
                     record_existed_before = True
                 elif path and path.is_file() and context.state.was_existing_file(path):
                     worker._skip_next_gallery_sleep = True
@@ -166,6 +185,16 @@ def _same_path(left: Path, right: Path) -> bool:
         return left.absolute() == right.absolute()
 
 
+def _adopt_twitter_planned_filename(downloaded_path: Path, existing_path: Path) -> Path:
+    """Keep one identical file while correcting an older Twitter filename."""
+    try:
+        downloaded_path.unlink()
+        existing_path.replace(downloaded_path)
+        return downloaded_path
+    except OSError:
+        return existing_path
+
+
 def _remove_cancelled_partial(worker, job) -> None:
     pathfmt = getattr(job, "pathfmt", None)
     temp_path = Path(getattr(pathfmt, "temppath", "") or "")
@@ -184,7 +213,9 @@ def _prepare_filename_fields(context: GalleryTrackingContext, kwdict: dict, ext:
     if context.global_utc_filenames:
         kwdict["razorbeam_global_utc"] = basic_utc_filename()
     if flags.is_twitter:
-        _prepare_twitter_filename_fields(kwdict, _filename_character_limit(context.worker.config.get("general", {})))
+        _prepare_twitter_filename_fields(kwdict, filename_character_limit(context.worker.config.get("general", {})))
+        item_number = len(context.state.downloaded) + 1
+        kwdict["razorbeam_twitter_suffix"] = f" ({item_number})" if item_number > 1 else ""
     if flags.is_instagram:
         item_number = len(context.state.downloaded) + 1
         kwdict["razorbeam_instagram_suffix"] = (
@@ -196,14 +227,6 @@ def _prepare_filename_fields(context: GalleryTrackingContext, kwdict: dict, ext:
         media_date = kwdict.get("date")
         if hasattr(media_date, "timestamp"):
             kwdict["razorbeam_booru_media_id"] = str(int(media_date.timestamp() * 1_000_000))
-
-
-def _filename_character_limit(general: dict) -> int:
-    try:
-        limit = int(general.get("filename_character_limit", 100))
-    except (TypeError, ValueError):
-        limit = 100
-    return max(25, min(180, limit))
 
 
 def _truncate_sanitized_content(value: str, limit: int) -> str:
@@ -256,7 +279,7 @@ def _prepare_twitter_filename_fields(kwdict: dict, limit: int) -> None:
         or kwdict.get("id")
         or "tweet"
     )
-    content = clean(content, fallback=str(kwdict.get("id") or "tweet"))
+    content = clean(strip_twitter_shortlinks(content), fallback=str(kwdict.get("id") or "tweet"))
     content = _truncate_sanitized_content(content, limit)
 
     kwdict["razorbeam_twitter_display"] = display
@@ -290,7 +313,15 @@ def _should_skip_media(context: GalleryTrackingContext, ext: str) -> bool:
     return False
 
 
-def _capture_site_metadata(context: GalleryTrackingContext, kwdict: dict, ext: str) -> None:
+def _capture_site_metadata(
+    context: GalleryTrackingContext,
+    kwdict: dict,
+    ext: str,
+    media_url: str = "",
+) -> None:
+    from catalog import capture_gallery_info
+
+    capture_gallery_info(context.worker, kwdict, media_url)
     if context.is_catbox:
         return
     if "username" in kwdict:
@@ -327,7 +358,7 @@ def _capture_site_metadata(context: GalleryTrackingContext, kwdict: dict, ext: s
 
 def _sanitize_twitter_fields(kwdict: dict) -> None:
     if isinstance(kwdict.get("content"), str):
-        kwdict["content"] = strip_emojis(kwdict["content"])
+        kwdict["content"] = strip_emojis(strip_twitter_shortlinks(kwdict["content"]))
     for key in ("user", "author"):
         if not isinstance(kwdict.get(key), dict):
             continue

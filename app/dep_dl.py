@@ -1,4 +1,5 @@
 import os
+import datetime
 import platform
 import queue
 import re
@@ -34,13 +35,14 @@ os.environ["PATH"] += os.pathsep + str(RESOURCE_ROOT / "bin")
 
 BINARIES = {
     "Windows": {
-        "ffmpeg": "ffmpeg-win64-v4.1.exe",
-        "ffprobe": "ffprobe-win64-v4.1.exe",
         "deno": "deno-x86_64-pc-windows-msvc.zip",
     },
 }
 
-FFMPEG_BASE_URL = "https://github.com/imageio/imageio-binaries/raw/183aef992339cc5a463528c75dd298db15fd346f/ffmpeg/"
+FFMPEG_ARCHIVE_URL = (
+    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+)
+MINIMUM_FFMPEG_MAJOR = 7
 DENO_BASE_URL = "https://github.com/denoland/deno/releases/latest/download/"
 DEPENDENCY_NOTICE = "Attention! This program is placing some dependencies in your appdata folder! The exact location is: {path}"
 
@@ -137,6 +139,43 @@ class DepWorker(QThread):
         except OSError:
             return False
 
+    @staticmethod
+    def _modern_ffmpeg(path: str | Path) -> bool:
+        try:
+            version = sp.run(
+                [str(path), "-version"],
+                stdout=sp.PIPE,
+                stderr=sp.STDOUT,
+                text=True,
+                timeout=10,
+                creationflags=sp.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            )
+            output = version.stdout or ""
+            release_match = re.search(
+                r"ffmpeg version\s+(?:n)?(\d+)", output, re.IGNORECASE
+            )
+            library_match = re.search(r"libavutil\s+(\d+)\.", output, re.IGNORECASE)
+            modern_release = bool(
+                release_match and int(release_match.group(1)) >= MINIMUM_FFMPEG_MAJOR
+            )
+            modern_nightly = bool(library_match and int(library_match.group(1)) >= 59)
+            if version.returncode != 0 or not (modern_release or modern_nightly):
+                return False
+            decoders = sp.run(
+                [str(path), "-hide_banner", "-decoders"],
+                stdout=sp.PIPE,
+                stderr=sp.STDOUT,
+                text=True,
+                timeout=10,
+                creationflags=sp.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            )
+            decoder_text = (decoders.stdout or "").casefold()
+            return decoders.returncode == 0 and (
+                "libdav1d" in decoder_text or "av1_cuvid" in decoder_text
+            )
+        except (OSError, ValueError, sp.TimeoutExpired):
+            return False
+
     def _clean_binary_artifacts(self):
         if not BIN_DIR.exists():
             return
@@ -184,12 +223,8 @@ class DepWorker(QThread):
         if system_os != "Windows":
             return
 
-        required_binaries = ["ffmpeg", "ffprobe", "deno"]
         self._clean_binary_artifacts()
-        target_names = {
-            exe: f"{exe}.exe"
-            for exe in required_binaries
-        }
+        target_names = {exe: f"{exe}.exe" for exe in ("ffmpeg", "ffprobe", "deno")}
 
         if self.update_ytdlp:
             for target_name in target_names.values():
@@ -200,16 +235,38 @@ class DepWorker(QThread):
                     except Exception as e:
                         logger.warning(f"Could not remove {target_name} for update: {e}")
 
-        missing_exes = []
-        for exe in required_binaries:
-            target_path = BIN_DIR / target_names[exe]
-            path_match = shutil.which(exe)
-            if self._usable_binary(target_path) and not self.update_ytdlp:
-                self.detected_binary_locations[target_names[exe]] = "appdata"
-            elif path_match and not self.update_ytdlp:
-                self.detected_binary_locations[target_names[exe]] = "PATH"
-            else:
-                missing_exes.append(exe)
+        appdata_ffmpeg = BIN_DIR / target_names["ffmpeg"]
+        appdata_ffprobe = BIN_DIR / target_names["ffprobe"]
+        path_ffmpeg = shutil.which("ffmpeg")
+        path_ffprobe = shutil.which("ffprobe")
+        modern_appdata_pair = (
+            not self.update_ytdlp
+            and self._usable_binary(appdata_ffprobe)
+            and self._modern_ffmpeg(appdata_ffmpeg)
+        )
+        modern_path_pair = (
+            not self.update_ytdlp
+            and bool(path_ffprobe)
+            and bool(path_ffmpeg)
+            and self._modern_ffmpeg(path_ffmpeg)
+        )
+        if modern_appdata_pair:
+            self.detected_binary_locations["ffmpeg.exe"] = "appdata"
+            self.detected_binary_locations["ffprobe.exe"] = "appdata"
+        elif modern_path_pair:
+            self.detected_binary_locations["ffmpeg.exe"] = "PATH"
+            self.detected_binary_locations["ffprobe.exe"] = "PATH"
+        else:
+            self.missing.append((FFMPEG_ARCHIVE_URL, str(appdata_ffmpeg)))
+
+        deno_target = BIN_DIR / target_names["deno"]
+        path_deno = shutil.which("deno")
+        if self._usable_binary(deno_target) and not self.update_ytdlp:
+            self.detected_binary_locations["deno.exe"] = "appdata"
+        elif path_deno and not self.update_ytdlp:
+            self.detected_binary_locations["deno.exe"] = "PATH"
+        else:
+            self.missing.append((DENO_BASE_URL + BINARIES[system_os]["deno"], str(deno_target)))
 
         if self.detected_binary_locations:
             appdata_hits = [name for name, location in self.detected_binary_locations.items() if location == "appdata"]
@@ -219,23 +276,13 @@ class DepWorker(QThread):
             if path_hits:
                 self.progress.emit(f"{', '.join(path_hits)} detected in PATH! Skipping appdata download...")
 
-        if not missing_exes:
+        if not self.missing:
             return
 
         self._emit_dependency_notice()
 
-        for exe in missing_exes:
-            binary_name = BINARIES[system_os][exe]
-            target_path = str(BIN_DIR / target_names[exe])
-            if exe == "deno":
-                url = DENO_BASE_URL + binary_name
-            else:
-                url = FFMPEG_BASE_URL + binary_name
-
-            self.missing.append((url, target_path))
-
     def _check_python_dependencies(self):
-        package_names = ("yt_dlp", "yt_dlp_ejs", "gallery_dl", "curl_cffi", "PIL", "playwright")
+        package_names = ("yt_dlp", "yt_dlp_ejs", "gallery_dl", "curl_cffi", "PIL", "playwright", "mutagen")
         python_deps_dir = ensure_python_deps_path()
 
         for package_name in package_names:
@@ -245,6 +292,12 @@ class DepWorker(QThread):
                 return
         try:
             version_text = (python_deps_dir / "yt_dlp" / "version.py").read_text(encoding="utf-8")
+            release = re.search(r"^__version__\s*=\s*['\"](\d{4})\.(\d{2})\.(\d{2})", version_text, re.MULTILINE)
+            if release:
+                released = datetime.date(*(int(part) for part in release.groups()))
+                if (datetime.date.today() - released).days > 14:
+                    self.python_needed = True
+                    self.progress.emit("Extractor runtime is older than 14 days; checking for updated dependencies.")
             channel_match = re.search(r"^CHANNEL\s*=\s*['\"]([^'\"]+)['\"]", version_text, re.MULTILINE)
             if not channel_match or channel_match.group(1) != "nightly":
                 self.python_needed = True
@@ -253,7 +306,7 @@ class DepWorker(QThread):
 
     @staticmethod
     def _missing_python_packages(python_deps_dir: Path) -> list[str]:
-        package_names = ("yt_dlp", "yt_dlp_ejs", "gallery_dl", "curl_cffi", "PIL", "playwright")
+        package_names = ("yt_dlp", "yt_dlp_ejs", "gallery_dl", "curl_cffi", "PIL", "playwright", "mutagen")
         return [
             package_name
             for package_name in package_names
@@ -284,7 +337,7 @@ class DepWorker(QThread):
         self._check_python_dependencies()
 
         if not self.update_ytdlp and not self.missing and not self.python_needed:
-            self.progress.emit("Your dependencies are all up to date!")
+            self.progress.emit("Required dependencies are installed.")
 
         if self.missing:
             for url, target in self.missing:
@@ -308,16 +361,17 @@ class DepWorker(QThread):
         target_dir = self._new_python_target("official")
         target_dir.mkdir(parents=True, exist_ok=True)
         self._emit_dependency_notice()
-        specs = ("yt-dlp[default,curl-cffi]", "gallery-dl", "curl-cffi", "pillow", "playwright")
+        specs = ("yt-dlp[default,curl-cffi]", "gallery-dl", "curl-cffi", "pillow", "playwright", "mutagen")
         dependency_labels = (
             ("nightly yt-dlp", ("yt-dlp", "yt_dlp", "yt-dlp[default,curl-cffi]")),
             ("gallery-dl", ("gallery-dl", "gallery_dl")),
             ("curl-cffi", ("curl-cffi", "curl_cffi")),
             ("pillow", ("pillow", "PIL")),
             ("playwright", ("playwright",)),
+            ("mutagen", ("mutagen",)),
         )
 
-        self.progress.emit("Updating Python dependencies via uv: nightly yt-dlp, gallery-dl, curl-cffi, pillow, playwright")
+        self.progress.emit("Updating Python dependencies via uv: nightly yt-dlp, gallery-dl, curl-cffi, pillow, playwright, mutagen")
         try:
             uv_exe = ensure_uv(self.progress.emit)
             python_executable = self._python_executable()
@@ -465,41 +519,68 @@ class DepWorker(QThread):
         return PY_DEPS_ROOT / f"{prefix}-{time.strftime('%Y%m%d-%H%M%S')}"
 
     def _download(self):
-        response = requests.get(self.url, stream=True)
-        response.raise_for_status()
-
-        total_size = int(response.headers.get("content-length", 0))
-        block_size = 8192
-        downloaded = 0
-        last_logged_pct = -5
-        last_logged_mb = -5
-
         display_name = os.path.basename(self.filename)
         temp_filename = self.filename + ".part"
+        with requests.get(self.url, stream=True, timeout=(15, 60)) as response:
+            response.raise_for_status()
 
-        with open(temp_filename, "wb") as f:
-            for chunk in response.iter_content(chunk_size=block_size):
-                if not chunk:
-                    continue
-                f.write(chunk)
-                downloaded += len(chunk)
+            total_size = int(response.headers.get("content-length", 0))
+            block_size = 8192
+            downloaded = 0
+            last_logged_pct = -5
+            last_logged_mb = -5
 
-                if total_size > 0:
-                    percentage = int((downloaded / total_size) * 100)
-                    should_log = percentage == 100 or percentage >= last_logged_pct + 5
-                    if should_log:
-                        last_logged_pct = (percentage // 5) * 5
+            with open(temp_filename, "wb") as f:
+                for chunk in response.iter_content(chunk_size=block_size):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    downloaded += len(chunk)
+
+                    if total_size > 0:
+                        percentage = int((downloaded / total_size) * 100)
+                        should_log = percentage == 100 or percentage >= last_logged_pct + 5
+                        if should_log:
+                            last_logged_pct = (percentage // 5) * 5
+                            dl_mb = downloaded / (1024 * 1024)
+                            tot_mb = total_size / (1024 * 1024)
+                            status = f"Downloading dependency: ({display_name}) {dl_mb:.2f} / {tot_mb:.2f} MB {percentage}%"
+                            self.progress.emit(status)
+                    else:
                         dl_mb = downloaded / (1024 * 1024)
-                        tot_mb = total_size / (1024 * 1024)
-                        status = f"Downloading dependency: ({display_name}) {dl_mb:.2f} / {tot_mb:.2f} MB {percentage}%"
-                        self.progress.emit(status)
-                else:
-                    dl_mb = downloaded / (1024 * 1024)
-                    current_mb = int(dl_mb)
-                    if current_mb >= last_logged_mb + 5:
-                        last_logged_mb = current_mb
-                        status = f"Downloading dependency: ({display_name}) {dl_mb:.2f} MB"
-                        self.progress.emit(status)
+                        current_mb = int(dl_mb)
+                        if current_mb >= last_logged_mb + 5:
+                            last_logged_mb = current_mb
+                            status = f"Downloading dependency: ({display_name}) {dl_mb:.2f} MB"
+                            self.progress.emit(status)
+
+        if self.url == FFMPEG_ARCHIVE_URL:
+            zip_filename = temp_filename + ".zip"
+            try:
+                shutil.move(temp_filename, zip_filename)
+                staged = {}
+                with zipfile.ZipFile(zip_filename, "r") as zf:
+                    for executable in ("ffmpeg.exe", "ffprobe.exe"):
+                        member = next(
+                            (
+                                name for name in zf.namelist()
+                                if name.replace("\\", "/").casefold().endswith(f"/bin/{executable}")
+                            ),
+                            None,
+                        )
+                        if not member:
+                            raise RuntimeError(f"FFmpeg bundle is missing {executable}.")
+                        staged_path = BIN_DIR / f"{executable}.part"
+                        with zf.open(member) as source, open(staged_path, "wb") as target:
+                            shutil.copyfileobj(source, target)
+                        staged[executable] = staged_path
+                for executable, staged_path in staged.items():
+                    os.replace(staged_path, BIN_DIR / executable)
+                return
+            finally:
+                Path(zip_filename).unlink(missing_ok=True)
+                for executable in ("ffmpeg.exe", "ffprobe.exe"):
+                    (BIN_DIR / f"{executable}.part").unlink(missing_ok=True)
 
         if self.url.endswith(".zip"):
             try:

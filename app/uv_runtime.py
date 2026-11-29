@@ -36,7 +36,7 @@ def ensure_uv(progress=None) -> Path:
     target = uv_exe_path()
     if target.is_file() and target.stat().st_size > 0:
         if progress:
-            progress(f"uv.exe detected in appdata! Skipping appdata download...")
+            progress("uv.exe detected in appdata! Skipping appdata download...")
         return target
 
     target.parent.mkdir(parents=True, exist_ok=True)

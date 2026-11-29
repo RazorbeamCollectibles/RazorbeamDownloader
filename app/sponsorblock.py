@@ -80,7 +80,3 @@ def segment_count(video_id: str | None, categories: list[str]) -> int:
         return 0
     except Exception:
         return 0
-
-
-def segments_exist(video_id: str | None, categories: list[str]) -> bool:
-    return segment_count(video_id, categories) > 0

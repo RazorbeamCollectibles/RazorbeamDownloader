@@ -3,3 +3,4 @@ requests
 tomlkit==0.14.0
 qtawesome==1.4.0
 platformdirs==4.5.1
+mutagen

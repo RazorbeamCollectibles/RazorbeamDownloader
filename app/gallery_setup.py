@@ -4,10 +4,11 @@ from dataclasses import dataclass
 from urllib.parse import urlparse
 
 from booru import is_booru_url
+from downloaders.filename import filename_character_limit
 from exhentai_passport import sync_exhentai_passport_cookie_file
 from fourchan import is_thread_url as is_4chan_thread_url
 from runtime_support import stored_cookie_file
-from url_rules import is_ehentai_url, is_twitter_url
+from url_rules import is_ehentai_url, is_reddit_url, is_twitter_url
 
 
 logger = logging.getLogger(__name__)
@@ -37,7 +38,7 @@ def site_flags(link: str) -> GallerySiteFlags:
         is_coomer="coomer." in link_lower,
         is_imgur=is_imgur,
         is_imgur_album=is_imgur and urlparse(link).path.lower().startswith("/a/"),
-        is_reddit="i.redd.it" in link_lower or "preview.redd.it" in link_lower,
+        is_reddit=is_reddit_url(link),
         is_instagram="instagram.com" in link_lower,
         is_twitter=is_twitter_url(link),
         is_redgifs="redgifs.com" in link_lower,
@@ -101,7 +102,7 @@ def configure_sleep(gdl_config, flags: GallerySiteFlags, sleep_seconds: float, w
         gdl_config.set(("extractor", "exhentai"), "sleep-extractor", sleep_seconds)
         gdl_config.set(("extractor", "exhentai"), "retries", 6)
         gdl_config.set(("extractor", "exhentai"), "original", True)
-        logger.info(f"Download ({worker_id}) E-Hentai gallery detected: Sleeping {sleep_seconds:g} second{suffix} between each download.")
+        logger.info(f"Download ({worker_id}) SadPanda gallery detected: Sleep timer locked to {sleep_seconds:g} second{suffix} by site timeout policy.")
     elif flags.is_imgur_album:
         gdl_config.set(("extractor", "imgur"), "sleep", sleep_seconds)
         logger.info(f"Download ({worker_id}) Imgur album detected: Sleeping {sleep_seconds:g} second{suffix} between each download.")
@@ -119,17 +120,9 @@ def configure_sleep(gdl_config, flags: GallerySiteFlags, sleep_seconds: float, w
         logger.info(f"Download ({worker_id}) Redgifs batch detected: Sleeping {sleep_seconds:g} second{suffix} between each download.")
 
 
-def _filename_character_limit(general: dict) -> int:
-    try:
-        limit = int(general.get("filename_character_limit", 100))
-    except (TypeError, ValueError):
-        limit = 100
-    return max(25, min(180, limit))
-
-
 def filename_template(config: dict, flags: GallerySiteFlags) -> str:
     general = config["general"]
-    content_limit = _filename_character_limit(general)
+    content_limit = filename_character_limit(general)
     global_utc_filenames = general.get("utc_filenames_only", False)
     chan_only_filename = flags.is_4chan_thread and general.get("4chan_only_filename", False)
     chan_cdn_identifier = flags.is_4chan_thread and general.get("4chan_utc_filenames", False)
@@ -175,17 +168,17 @@ def filename_template(config: dict, flags: GallerySiteFlags) -> str:
         date_suffix = f" - {today}" if date_format == 0 else ""
     elif flags.is_twitter:
         if general.get("twitter_social_filename", False):
-            name_tpl = "{razorbeam_twitter_display} - @{razorbeam_twitter_handle} - {razorbeam_twitter_content}"
+            name_tpl = "{razorbeam_twitter_display} - @{razorbeam_twitter_handle} - {razorbeam_twitter_content}{razorbeam_twitter_suffix}"
         else:
             fn_format = general.get("filename_format", 0)
             if fn_format == 0:
-                name_tpl = "{filename}"
+                name_tpl = "{filename}{razorbeam_twitter_suffix}"
             elif fn_format == 1:
-                name_tpl = "{content[:35]|title|filename}"
+                name_tpl = "{content[:35]|title|filename}{razorbeam_twitter_suffix}"
             elif fn_format == 2:
-                name_tpl = "{filename} - {content[:35]|title|filename}"
+                name_tpl = "{filename} - {content[:35]|title|filename}{razorbeam_twitter_suffix}"
             else:
-                name_tpl = "{content[:35]|title|filename} - {filename}"
+                name_tpl = "{content[:35]|title|filename} - {filename}{razorbeam_twitter_suffix}"
         date_format = general.get("date_format", 0)
         today = datetime.date.today().strftime("%Y-%m-%d")
         date_prefix = f"{today} - " if date_format == 1 else ""
@@ -208,6 +201,22 @@ def filename_template(config: dict, flags: GallerySiteFlags) -> str:
                 date_suffix = ""
         elif flags.is_imgur:
             name_tpl = "{filename}"
+            date_format = general.get("date_format", 0)
+            today = datetime.date.today().strftime("%Y-%m-%d")
+            date_prefix = f"{today} - " if date_format == 1 else ""
+            date_suffix = f" - {today}" if date_format == 0 else ""
+        elif flags.is_reddit:
+            fn_format = general.get("filename_format", 0)
+            title_tpl = "{title|content|subreddit|reddit}"
+            file_tpl = "{filename|id}"
+            if fn_format == 0:
+                name_tpl = file_tpl
+            elif fn_format == 1:
+                name_tpl = title_tpl
+            elif fn_format == 2:
+                name_tpl = f"{file_tpl} - {title_tpl}"
+            else:
+                name_tpl = f"{title_tpl} - {file_tpl}"
             date_format = general.get("date_format", 0)
             today = datetime.date.today().strftime("%Y-%m-%d")
             date_prefix = f"{today} - " if date_format == 1 else ""

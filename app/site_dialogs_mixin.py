@@ -7,7 +7,7 @@ from color_theme import ui_color
 
 from booru import is_booru_batch_url, is_booru_url
 from fourchan import is_thread_url as is_4chan_thread_url
-from ui.option_widgets import NoWheelComboBox
+from ui.option_widgets import CollapsibleSection, NoWheelComboBox
 from utils import ItemRoles
 
 logger = logging.getLogger(__name__)
@@ -22,13 +22,54 @@ def cookies_required_dialog_cls():
 class SiteDialogsMixin:
     def handle_cookies_required(self, item, link, site_name):
         item.setData(0, ItemRoles.CookiePromptedRole, True)
+        waiting = getattr(self, "_cookie_import_waiting", None)
+        if waiting is None:
+            waiting = self._cookie_import_waiting = []
+        if not any(entry[0] is item for entry in waiting):
+            waiting.append((item, site_name))
+        if getattr(self, "_cookie_import_active", False):
+            return
+
+        def resume_waiting(browser):
+            pending = list(self._cookie_import_waiting)
+            self._cookie_import_waiting.clear()
+            self._cookie_import_active = False
+            self._cookie_import_session_browser = browser
+            for pending_item, pending_site in pending:
+                try:
+                    config = (pending_item.data(0, ItemRoles.ConfigRole) or self.config).copy()
+                    config["general"] = config["general"].copy()
+                    config["general"]["cookies"] = browser
+                    pending_item.setData(0, ItemRoles.ConfigRole, config)
+                    pending_item.setData(0, ItemRoles.CookieRetryAllowedRole, True)
+                    logger.info(f"Using imported {browser} cookies. Retrying {pending_site} download.")
+                    self.retry_download_item(pending_item)
+                except RuntimeError:
+                    continue  # Row may have been deleted during the import.
+
+        def reset_waiting():
+            pending = list(self._cookie_import_waiting)
+            self._cookie_import_waiting.clear()
+            self._cookie_import_active = False
+            for pending_item, _ in pending:
+                try:
+                    pending_item.setData(0, ItemRoles.CookiePromptedRole, False)
+                    pending_item.setData(0, ItemRoles.CookieRetryAllowedRole, False)
+                except RuntimeError:
+                    continue
+
+        imported = getattr(self, "_cookie_import_session_browser", None)
+        if imported:
+            resume_waiting(imported)
+            return
+        self._cookie_import_active = True
         dialog = cookies_required_dialog_cls()(self, site_name)
         current_browser = self.config["general"].get("cookies", "None")
         index = dialog.browser.findData(current_browser)
         if index >= 0:
             dialog.browser.setCurrentIndex(index)
         if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
-            item.setData(0, ItemRoles.CookiePromptedRole, False)
+            reset_waiting()
             logger.info(f"{site_name} cookie import cancelled.")
             return
 
@@ -43,12 +84,10 @@ class SiteDialogsMixin:
         item.setData(0, ItemRoles.ConfigRole, config)
 
         def retry_after_import():
-            logger.info(f"Successfully imported {browser} cookies. Retrying {site_name} download.")
-            self.retry_download_item(item)
+            resume_waiting(browser)
 
         def reset_failed_import():
-            item.setData(0, ItemRoles.CookiePromptedRole, False)
-            item.setData(0, ItemRoles.CookieRetryAllowedRole, False)
+            reset_waiting()
 
         self.test_cookie(browser, on_success=retry_after_import, on_failure=reset_failed_import)
 
@@ -58,6 +97,138 @@ class SiteDialogsMixin:
     def is_booru_link(self, link):
         return is_booru_url(link)
 
+    def is_archive_catalog_link(self, link):
+        from archive_org import is_archive_catalog_url
+
+        return is_archive_catalog_url(link)
+
+    def prepare_archive_config(self, link):
+        from ui.archive_dialog import ArchiveSelectionDialog
+
+        pending = getattr(self, "_prepared_archive_catalog_config", None)
+        if pending and pending[0] == link:
+            self._prepared_archive_catalog_config = None
+            return pending[1]
+
+        dialog = ArchiveSelectionDialog(
+            link,
+            self.config.get("general", {}).get("filesize_format", "binary"),
+            self,
+        )
+        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return None
+        selected_files = dialog.selected_files()
+        if not selected_files:
+            return None
+
+        config = self.config.copy()
+        config["general"] = self.config["general"].copy()
+        config["general"]["archive_selected_files"] = selected_files
+        config["general"]["archive_catalog_mode"] = dialog.catalog_mode
+        return config
+
+    def on_catalog_enabled_toggled(self, checked: bool) -> None:
+        from catalog import ensure_catalog_config, has_catalogs
+
+        ensure_catalog_config(self.config)["enabled"] = bool(checked)
+        self.pb_catalog.setVisible(bool(checked and has_catalogs()))
+        self.save_config()
+
+    def on_catalog_blur_sensitive_default_toggled(self, checked: bool) -> None:
+        from catalog import ensure_catalog_config
+
+        ensure_catalog_config(self.config)["blur_sensitive_entries_by_default"] = bool(checked)
+        self.save_config()
+
+    def on_catalog_double_click_full_post_toggled(self, checked: bool) -> None:
+        from catalog import ensure_catalog_config
+
+        ensure_catalog_config(self.config)["double_click_social_full_post"] = bool(checked)
+        self.save_config()
+
+    def on_catalog_platform_toggled(self, platform: str, checked: bool) -> None:
+        from catalog import ensure_catalog_config
+
+        ensure_catalog_config(self.config)["platforms"][platform] = bool(checked)
+        self.save_config()
+
+    def refresh_catalog_option_sections(self) -> None:
+        from catalog import available_platforms, ensure_catalog_config
+
+        while self.catalog_platforms_layout.count():
+            item = self.catalog_platforms_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self.catalog_platform_controls = {}
+        platform_settings = ensure_catalog_config(self.config)["platforms"]
+        for platform, label in available_platforms():
+            section = CollapsibleSection(label)
+            checkbox = QtWidgets.QCheckBox(f"Enable {label} cataloging")
+            checkbox.setChecked(bool(platform_settings.get(platform, True)))
+            checkbox.toggled.connect(
+                lambda checked, platform=platform: self.on_catalog_platform_toggled(platform, checked)
+            )
+            section.content_layout.addWidget(checkbox)
+            self.catalog_platforms_layout.addWidget(section)
+            self.catalog_platform_controls[platform] = checkbox
+
+    def catalog_became_available(self) -> None:
+        if not self.cb_enable_catalog.isChecked():
+            self.cb_enable_catalog.setChecked(True)
+        self.pb_catalog.setVisible(True)
+        self.refresh_catalog_option_sections()
+        self.save_config()
+
+    def catalog_contents_changed(self) -> None:
+        from catalog import ensure_catalog_config, has_catalogs
+
+        enabled = bool(ensure_catalog_config(self.config).get("enabled"))
+        self.pb_catalog.setVisible(bool(enabled and has_catalogs()))
+        self.refresh_catalog_option_sections()
+
+    def archive_catalog_became_available(self) -> None:
+        self.catalog_became_available()
+
+    def open_catalog(self) -> None:
+        from ui.catalog_dialog import CatalogDialog
+
+        library = CatalogDialog(
+            self.config,
+            self.config.get("general", {}).get("filesize_format", "binary"),
+            self,
+        )
+        def queue_selection(
+            selected_urls: list[str],
+            selected_files: list[dict],
+            selected_source_url: str,
+            catalog_mode: str,
+        ) -> None:
+            if selected_urls:
+                original_text = self.te_link.toPlainText()
+                try:
+                    self.te_link.setPlainText("\n".join(selected_urls))
+                    self.button_add()
+                finally:
+                    self.te_link.setPlainText(original_text)
+                return
+            if not selected_files or not selected_source_url:
+                return
+            config = self.config.copy()
+            config["general"] = self.config["general"].copy()
+            config["general"]["archive_selected_files"] = selected_files
+            config["general"]["archive_catalog_mode"] = catalog_mode
+            self._prepared_archive_catalog_config = (selected_source_url, config)
+            original_text = self.te_link.toPlainText()
+            try:
+                self.te_link.setPlainText(selected_source_url)
+                self.button_add()
+            finally:
+                self.te_link.setPlainText(original_text)
+
+        library.selection_requested.connect(queue_selection)
+        library.exec()
+
     def host_from_codes(self, *codes):
         return "".join(chr(code) for code in codes)
 
@@ -65,7 +236,12 @@ class SiteDialogsMixin:
         try:
             from urllib.parse import urlparse
             host = urlparse(link).netloc.lower()
-            restricted_hosts = (self.host_from_codes(115, 97, 110, 107, 97, 107, 117, 99, 111, 109, 112, 108, 101, 120, 46, 99, 111, 109), self.host_from_codes(115, 97, 110, 107, 97, 107, 117, 46, 97, 112, 112), self.host_from_codes(99, 104, 97, 110, 46, 115, 97, 110, 107, 97, 107, 117, 99, 111, 109, 112, 108, 101, 120, 46, 99, 111, 109)); return any(part in host for part in restricted_hosts)
+            restricted_hosts = (
+                self.host_from_codes(115, 97, 110, 107, 97, 107, 117, 99, 111, 109, 112, 108, 101, 120, 46, 99, 111, 109),
+                self.host_from_codes(115, 97, 110, 107, 97, 107, 117, 46, 97, 112, 112),
+                self.host_from_codes(99, 104, 97, 110, 46, 115, 97, 110, 107, 97, 107, 117, 99, 111, 109, 112, 108, 101, 120, 46, 99, 111, 109),
+            )
+            return any(part in host for part in restricted_hosts)
         except Exception:
             return False
 
@@ -184,7 +360,7 @@ class SiteDialogsMixin:
             buttons.addWidget(button)
         layout.addLayout(buttons)
 
-        remember = QtWidgets.QCheckBox("Remember download option")
+        remember = QtWidgets.QCheckBox("Remember selection")
         remember_layout = QtWidgets.QHBoxLayout()
         remember_layout.addStretch()
         remember_layout.addWidget(remember)

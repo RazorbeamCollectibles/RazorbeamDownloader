@@ -16,7 +16,7 @@ class CookiesRequiredDialog(QtWidgets.QDialog):
 
         layout = QtWidgets.QVBoxLayout(self)
         message = QtWidgets.QLabel(
-            f"{site_name} could not complete this download anonymously.<br><br>"
+            "RBD could not complete this download anonymously.<br><br>"
             "Import cookies from a browser where you are already signed in, then retry."
         )
         message.setWordWrap(True)

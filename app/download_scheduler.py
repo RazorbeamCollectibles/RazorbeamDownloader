@@ -6,7 +6,7 @@ from urllib.parse import urlparse
 
 from booru import is_booru_url
 from fourchan import is_archive_url as is_4chan_archive_url
-from url_rules import is_ehentai_url, normalize_mirror_url
+from url_rules import is_ehentai_url, is_profile_collection_url, normalize_mirror_url
 
 
 @dataclass(frozen=True)
@@ -16,6 +16,7 @@ class DownloadLane:
 
 
 FAMILY_LIMITS = {
+    "collection": 1,
     "youtube": 1,
     "instagram": 1,
     "booru": 2,
@@ -27,6 +28,7 @@ FAMILY_LIMITS = {
 }
 
 LANE_LIMITS = {
+    "collection": 1,
     "youtube": 1,
     "instagram": 1,
     "booru": 1,
@@ -42,11 +44,15 @@ def download_lane(link: str) -> DownloadLane:
     link = normalize_mirror_url(link)
     try:
         parsed = urlparse(link or "")
-        host = parsed.netloc.lower().lstrip("www.")
+        host = parsed.netloc.lower().removeprefix("www.")
         path = parsed.path.lower()
     except Exception:
         return DownloadLane("generic", "generic:unknown")
 
+    if is_profile_collection_url(link) or (
+        host == "erome.com" and path.startswith("/a/")
+    ):
+        return DownloadLane("collection", "collection")
     if host in {"youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}:
         return DownloadLane("youtube", "youtube")
     if host.endswith("ytimg.com") or host.endswith("ggpht.com") or host.endswith("googleusercontent.com"):

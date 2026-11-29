@@ -3,26 +3,18 @@ from __future__ import annotations
 import html
 import json
 import re
-import subprocess
 import time
 import urllib.parse
 from pathlib import Path
-from urllib.parse import urlparse
 
 import yt_dlp
 
-from cancellation_runtime import run_ytdlp_download, sleep_interruptibly
-from downloaders.filename import get_unique_path, release_reserved_output_path, reserve_unique_output_path, sanitize_filename_core
-from filename_rules import apply_date_format, basic_utc_filename
-from http_client import add_browser_cookie_header, chrome_html_headers, chrome_media_headers, chrome_session, curl_requests
-from kvs import real_url as kvs_real_url
-from media_decode import decode_media_url_candidates, iter_string_values, normalize_hls_url, unpack_packed_js_blocks
-from tool_paths import installed_or_system_tool, tool_or_name
+from cancellation_runtime import run_ytdlp_download
+from downloaders.filename import get_unique_path, release_reserved_output_path, reserve_unique_output_path, sanitize_filename_core, strip_emojis
+from http_client import add_browser_cookie_header, chrome_html_headers, chrome_session, curl_requests
+from runtime_support import apply_yt_dlp_resume_policy
+from tool_paths import installed_or_system_tool
 from utils import TreeColumn
-
-
-def strip_emojis(value: str) -> str:
-    return ''.join(ch for ch in value if ord(ch) < 0x10000)
 
 
 def download_page_mp4(worker, logger, worker_logger_cls, silent_if_unavailable: bool = False, require_title_match: bool = False) -> bool:
@@ -228,7 +220,7 @@ def download_page_mp4(worker, logger, worker_logger_cls, silent_if_unavailable: 
                 filename_core = reserved_output_path.stem
                 outtmpl = str(out_dir / f"{filename_core}.%(ext)s")
                 before_files = set(out_dir.glob(f"{filename_core}.*"))
-                ydl_opts = {
+                ydl_opts = apply_yt_dlp_resume_policy({
                     "outtmpl": {"default": outtmpl},
                     "logger": worker_logger_cls(self.signals, self.item, self.id, self),
                     "progress_hooks": [self.progress_hook],
@@ -244,8 +236,7 @@ def download_page_mp4(worker, logger, worker_logger_cls, silent_if_unavailable: 
                         "Accept-Language": headers["Accept-Language"],
                         "Referer": self.link,
                     },
-                    "overwrites": True,
-                }
+                })
                 ffmpeg_exe = installed_or_system_tool("ffmpeg")
                 if ffmpeg_exe:
                     ydl_opts["ffmpeg_location"] = ffmpeg_exe
@@ -355,7 +346,7 @@ def download_page_mp4(worker, logger, worker_logger_cls, silent_if_unavailable: 
                             downloaded_size += len(chunk)
                             percent_str = f"{downloaded_size / total_size * 100:.1f}%" if total_size else "N/A"
                             elapsed = time.time() - start_time
-                            speed = downloaded_size / elapsed if elapsed > 0 else 0
+                            downloaded_size / elapsed if elapsed > 0 else 0
                             size_str = self._format_file_size(downloaded_size)
                             self.signals.progress.emit(self.item, [
                                 (TreeColumn.SIZE, size_str),
@@ -385,6 +376,8 @@ def download_page_mp4(worker, logger, worker_logger_cls, silent_if_unavailable: 
                         out_path.unlink()
                 except Exception:
                     pass
+                if self._stop:
+                    raise
                 logger.info(f"Download ({self.id}) Plain MP4 candidate rejected ({e}). Continuing with next available candidate.")
 
         if download_error is not None:

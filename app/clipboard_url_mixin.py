@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -10,8 +11,13 @@ from PySide6 import QtCore, QtWidgets
 from color_theme import progress_bar_stylesheet
 from app_ui_builder import DownloadTreeItem
 
-from url_rules import normalize_mirror_url
-from utils import ItemRoles, TreeColumn
+from url_rules import (
+    canonical_threads_post_url,
+    is_reddit_media_wrapper_url,
+    is_threads_post_url,
+    normalize_mirror_url,
+)
+from utils import ItemRoles
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +53,7 @@ class ClipboardUrlMixin:
         if not urls:
             return
 
-        existing_lines = [l.strip() for l in self.te_link.toPlainText().splitlines()]
+        existing_lines = [line.strip() for line in self.te_link.toPlainText().splitlines()]
         existing_keys = self.active_or_queued_download_keys(include_input=True)
 
         new_urls = []
@@ -110,6 +116,7 @@ class ClipboardUrlMixin:
         path = self.le_path.text()
         if not path:
             return
+        self.commit_output_directory()
         if self.canonical_download_key(link) in self.active_or_queued_download_keys(include_input=False):
             self.log_duplicate_youtube_skip(link)
             return
@@ -134,9 +141,6 @@ class ClipboardUrlMixin:
                 config = config.copy()
                 config["general"] = config["general"].copy()
                 config["general"]["direct_youtube_thumbnail_video_id"] = context_id
-        if self.completed_download_blocks_requeue(key, self.download_config_signature(config, preset)):
-            self.log_duplicate_youtube_skip(link)
-            return
         if self.is_restricted_site_link(link):
             self.show_restricted_site_block_dialog()
             logger.info(f"Blocked restricted-site download: {link}")
@@ -154,6 +158,15 @@ class ClipboardUrlMixin:
             config = config.copy()
             config["general"] = config["general"].copy()
             config["general"]["4chan_thread_media"] = media_choice
+        if self.is_archive_catalog_link(link):
+            config = self.prepare_archive_config(link)
+            if config is None:
+                logger.info(f"Cancelled Archive.org selection: {link}")
+                return
+        config_signature = self.download_config_signature(config, preset)
+        if self.completed_download_blocks_requeue(key, config_signature):
+            self.log_duplicate_youtube_skip(link)
+            return
         idx = self.index
         item = DownloadTreeItem(
             self.tw, [link, "-", "", "⏳", "-", "-"]
@@ -169,7 +182,7 @@ class ClipboardUrlMixin:
         item.setData(0, ItemRoles.PathRole, path)
         item.setData(0, ItemRoles.PresetRole, preset)
         item.setData(0, ItemRoles.ConfigRole, config)
-        item.setData(0, ItemRoles.ConfigSignatureRole, self.download_config_signature(config, preset))
+        item.setData(0, ItemRoles.ConfigSignatureRole, config_signature)
         worker = self.create_download_worker(item, config, link, path, preset)
         self.index += 1
         logger.info(f"Queued download ({idx}) added {link}")
@@ -192,13 +205,13 @@ class ClipboardUrlMixin:
                     continue
                 part = part.rstrip(".,;")
                 if part:
-                    urls.append(normalize_mirror_url(part))
+                    urls.append(part if is_reddit_media_wrapper_url(part) else normalize_mirror_url(part))
         return urls
 
     def youtube_video_id_from_url(self, link):
         try:
             parsed = urlparse(link)
-            host = parsed.netloc.lower().lstrip("www.")
+            host = parsed.netloc.lower().removeprefix("www.")
             if host == "youtu.be":
                 return parsed.path.strip("/").split("/")[0] or None
             if host.endswith("youtube.com"):
@@ -214,13 +227,15 @@ class ClipboardUrlMixin:
 
     def is_youtube_thumbnail_url(self, link):
         try:
-            host = urlparse(link).netloc.lower().lstrip("www.")
+            host = urlparse(link).netloc.lower().removeprefix("www.")
             return host.endswith("ytimg.com") or host.endswith("ggpht.com") or host.endswith("googleusercontent.com")
         except Exception:
             return False
 
     def canonical_download_key(self, link):
         link = normalize_mirror_url(link)
+        if is_threads_post_url(link):
+            link = canonical_threads_post_url(link)
         video_id = self.youtube_video_id_from_url(link)
         if video_id:
             return f"youtube:{video_id}"
@@ -228,6 +243,25 @@ class ClipboardUrlMixin:
 
     def download_config_signature(self, config, preset):
         general = dict(config.get("general", {}))
+        archive_files = general.pop("archive_selected_files", None)
+        if archive_files:
+            compact_selection = [
+                (
+                    entry.get("identifier"),
+                    entry.get("name"),
+                    entry.get("size"),
+                )
+                for entry in archive_files
+                if isinstance(entry, dict)
+            ]
+            encoded_selection = json.dumps(
+                compact_selection,
+                ensure_ascii=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            general["archive_selected_files_digest"] = hashlib.sha256(
+                encoded_selection
+            ).hexdigest()
         for ignored in (
             "geometry",
             "col_ratios",
@@ -292,7 +326,7 @@ class ClipboardUrlMixin:
     def is_page_chrome_url(self, url):
         try:
             parsed = urlparse(url)
-            host = parsed.netloc.lower().lstrip("www.").split(":", 1)[0]
+            host = parsed.netloc.lower().removeprefix("www.").split(":", 1)[0]
             path = parsed.path.lower()
             query = parse_qs(parsed.query)
             if host == "static.cdninstagram.com":
@@ -311,11 +345,12 @@ class ClipboardUrlMixin:
                 "about.instagram.com",
                 "help.instagram.com",
                 "developers.facebook.com",
-                "threads.com",
                 "facebook.com",
                 "meta.com",
             }:
                 return True
+            if host in {"threads.com", "threads.net"} or host.endswith((".threads.com", ".threads.net")):
+                return not is_threads_post_url(url)
             if host.endswith("instagram.com"):
                 if path.startswith("/_u/"):
                     return True
@@ -356,7 +391,7 @@ class ClipboardUrlMixin:
         try:
             from urllib.parse import urlparse, parse_qs
             parsed = urlparse(url)
-            host = parsed.netloc.lower().lstrip("www.").split(":")[0]
+            host = parsed.netloc.lower().removeprefix("www.").split(":")[0]
             query = parse_qs(parsed.query)
             if host.endswith("instagram.com") and ("__a" in query or "__d" in query or "/posts/" in parsed.path):
                 return True

@@ -13,9 +13,37 @@ ROOT.mkdir(parents=True, exist_ok=True)
 BIN_DIR = LOCAL_DATA_DIR / "dependencies"
 PY_DEPS_ROOT = BIN_DIR / "python"
 COOKIES_DIR = BIN_DIR / "cookies"
-for _runtime_dir in (LOCAL_DATA_DIR, BIN_DIR, PY_DEPS_ROOT, COOKIES_DIR, BIN_DIR / "color_schemes"):
+MEMORY_DIR = BIN_DIR / "memory"
+TV_MOVIES_DATA_DIR = BIN_DIR / "tv_movies"
+CATALOG_DATA_DIR = BIN_DIR / "catalog"
+SHARED_COLOR_SCHEMES_DIR = _LOCAL_APPDATA / "RazorbeamCollectibles" / "RazorbeamColorSchemes"
+for _runtime_dir in (
+    LOCAL_DATA_DIR,
+    BIN_DIR,
+    PY_DEPS_ROOT,
+    COOKIES_DIR,
+    MEMORY_DIR,
+    TV_MOVIES_DATA_DIR,
+    CATALOG_DATA_DIR,
+    SHARED_COLOR_SCHEMES_DIR,
+):
     _runtime_dir.mkdir(parents=True, exist_ok=True)
 _PY_DEPS_DIR = None
+
+
+def migrate_local_data_file(legacy_path: Path, destination: Path) -> Path:
+    """Move a loose runtime-data file into its permanent dependency folder."""
+    try:
+        if not legacy_path.is_file():
+            return destination
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if destination.is_file() and destination.stat().st_mtime >= legacy_path.stat().st_mtime:
+            legacy_path.unlink()
+        else:
+            legacy_path.replace(destination)
+    except OSError:
+        pass
+    return destination
 
 
 def _has_compatible_extension(path, package, stem):
@@ -166,6 +194,10 @@ class ItemRoles:
     CookieRetryAllowedRole = QtCore.Qt.UserRole + 12
     CookiePromptedRole = QtCore.Qt.UserRole + 13
     ResumeSourceIdRole = QtCore.Qt.UserRole + 14
+    WebpageRetryRole = QtCore.Qt.UserRole + 15
+    PreviewReplacementRole = QtCore.Qt.UserRole + 16
+    ArticleMediaParentRole = QtCore.Qt.UserRole + 17
+    ArticleMediaOrderRole = QtCore.Qt.UserRole + 18
     SortValueRole = QtCore.Qt.UserRole + 20
 
 

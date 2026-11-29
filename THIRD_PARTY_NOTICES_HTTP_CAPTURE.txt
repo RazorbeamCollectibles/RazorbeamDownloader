@@ -1,0 +1,14 @@
+Razorbeam Downloader - HTTP Toolkit capture dependency notice
+
+This integration uses Mockttp as an external runtime dependency.
+Mockttp is developed by HTTP Toolkit and is the HTTP(S) interception engine used by HTTP Toolkit.
+Repository: https://github.com/httptoolkit/mockttp
+Pinned runtime version: 4.6.0
+License: Apache License 2.0
+
+Portable Node.js is downloaded from the official Node.js distribution for this runtime.
+Node.js version: 24.16.0 LTS (Windows x64)
+Distribution: https://nodejs.org/dist/v24.16.0/
+
+No source from the AGPL-licensed httptoolkit-server or httptoolkit-ui repositories is copied into RBD by this patch.
+The Mockttp npm package and its dependency packages retain their own license files in the runtime node_modules tree.

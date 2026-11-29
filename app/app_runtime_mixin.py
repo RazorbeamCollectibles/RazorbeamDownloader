@@ -3,10 +3,12 @@ from __future__ import annotations
 import logging
 import os
 import re
+from pathlib import Path
 
 from PySide6 import QtCore, QtWidgets
 
 from app_workers import dependency_worker_cls, download_worker_cls
+from app_ui_builder import DownloadTreeItem
 from color_theme import (
     apply_application_theme,
     halted_progress_bar_stylesheet,
@@ -16,6 +18,7 @@ from color_theme import (
     ui_color,
 )
 from download_scheduler import can_start as scheduler_can_start
+from downloaders.filename import format_file_size
 from ui.option_widgets import CursorTooltipFilter
 from utils import ItemRoles, TreeColumn, saved_file_identity
 
@@ -47,6 +50,10 @@ class AppRuntimeMixin:
         self.saved_file_reconcile_timer.setInterval(1500)
         self.saved_file_reconcile_timer.timeout.connect(self.reconcile_saved_file_statuses)
         self.saved_file_reconcile_timer.start()
+        self.work_heartbeat_timer = QtCore.QTimer(self)
+        self.work_heartbeat_timer.setInterval(10000)
+        self.work_heartbeat_timer.timeout.connect(self.report_active_work_heartbeats)
+        self.work_heartbeat_timer.start()
         if (
             self.config["general"].get("extract_clipboard_urls", False)
             and self.cb_autostart.isChecked()
@@ -54,6 +61,46 @@ class AppRuntimeMixin:
             QtCore.QTimer.singleShot(0, self.process_clipboard_change)
         QtCore.QTimer.singleShot(100, self.reconcile_startup_shortcut_after_first_paint)
         QtCore.QTimer.singleShot(150, lambda: self.start_dependency_worker(update_ytdlp=False))
+        QtCore.QTimer.singleShot(300, self.start_application_update_check)
+
+    def report_active_work_heartbeats(self):
+        for worker_id, worker in list(self.workers.items()):
+            if (
+                not getattr(worker, "_stop", False)
+                and not self.worker_visible_progress_changed(worker)
+            ):
+                logger.info(f"Download ({worker_id}) Still working...")
+
+        queued_count = len(self.to_dl)
+        if queued_count:
+            logger.info(
+                f"{queued_count} download(s) queued; waiting for an available download lane."
+            )
+
+        try:
+            dependency_working = bool(self.dep_worker and self.dep_worker.isRunning())
+        except RuntimeError:
+            dependency_working = False
+        if dependency_working:
+            logger.info("Dependency check or update still working...")
+
+    def worker_visible_progress_changed(self, worker) -> bool:
+        item = getattr(worker, "item", None)
+        if item is None:
+            return False
+        progress = self.tw.itemWidget(item, TreeColumn.PROGRESS)
+        if progress is None:
+            return False
+        marker = (
+            progress.value(),
+            item.text(TreeColumn.SIZE),
+            item.text(TreeColumn.BATCH),
+        )
+        previous = getattr(worker, "_heartbeat_progress_marker", None)
+        worker._heartbeat_progress_marker = marker
+        if previous is None:
+            return progress.maximum() > progress.minimum() and progress.value() > progress.minimum()
+        return marker != previous
 
     def create_download_worker(self, item, config, link, path, preset):
         return download_worker_cls()(item, config, link, path, preset)
@@ -64,7 +111,153 @@ class AppRuntimeMixin:
         worker.signals.finished.connect(self.on_worker_finished)
         worker.signals.progress.connect(self.on_dl_progress)
         worker.signals.cookies_required.connect(self.handle_cookies_required)
+        worker.signals.article_media_requested.connect(self.queue_article_media_downloads)
+        worker.signals.article_media_started.connect(self.begin_article_media_download)
+        worker.signals.article_media_progress.connect(self.update_article_media_download)
+        worker.signals.article_media_saved.connect(self.report_saved_article_media)
+        worker.signals.article_oversize.connect(self.show_article_oversize_warning)
+        worker.signals.catalog_updated.connect(self.catalog_became_available)
         worker._rb_signals_connected = True
+
+    def _article_media_row(self, parent_id, url):
+        for row in range(self.tw.topLevelItemCount()):
+            item = self.tw.topLevelItem(row)
+            if (
+                item.data(0, ItemRoles.ArticleMediaParentRole) == parent_id
+                and str(item.data(0, ItemRoles.LinkRole) or "") == str(url or "")
+            ):
+                return item
+        return None
+
+    def begin_article_media_download(self, entry):
+        entry = dict(entry or {})
+        url = str(entry.get("url") or "").strip()
+        parent_id = entry.get("parent_id")
+        if not url or parent_id is None or self._article_media_row(parent_id, url) is not None:
+            return
+        item = DownloadTreeItem(self.tw, [url, "-", "", "\u2b06\ufe0f", "-"])
+        bar = QtWidgets.QProgressBar()
+        bar.setRange(0, 100)
+        bar.setValue(0)
+        bar.setTextVisible(False)
+        bar.setStyleSheet(progress_bar_stylesheet())
+        self.tw.setItemWidget(item, TreeColumn.PROGRESS, bar)
+        for column in range(self.tw.columnCount()):
+            item.setTextAlignment(column, QtCore.Qt.AlignmentFlag.AlignCenter)
+        item.setData(0, ItemRoles.LinkRole, url)
+        item.setData(0, ItemRoles.PathRole, str(entry.get("output_path") or ""))
+        item.setData(0, ItemRoles.ArticleMediaParentRole, parent_id)
+        item.setData(0, ItemRoles.ArticleMediaOrderRole, self._next_article_media_order(parent_id))
+        self._repin_article_media_rows()
+
+    def update_article_media_download(self, entry):
+        entry = dict(entry or {})
+        item = self._article_media_row(entry.get("parent_id"), entry.get("url"))
+        if item is None:
+            return
+        bar = self.tw.itemWidget(item, TreeColumn.PROGRESS)
+        if bar is not None and entry.get("percent") is not None:
+            value = max(0, min(100, int(entry["percent"])))
+            bar.setValue(value)
+            item.setData(TreeColumn.PROGRESS, ItemRoles.SortValueRole, value)
+        if entry.get("failed"):
+            item.setData(0, ItemRoles.HaltedProgressRole, True)
+            if bar is not None:
+                bar.setStyleSheet(halted_progress_bar_stylesheet())
+
+    def report_saved_article_media(self, entries):
+        grouped = {}
+        for entry in list(entries or []):
+            url = str(entry.get("url") or "").strip()
+            path = Path(str(entry.get("path") or ""))
+            parent_id = entry.get("parent_id")
+            if url and parent_id is not None and path.is_file():
+                grouped.setdefault((parent_id, url), []).append(path)
+        for (parent_id, url), paths in grouped.items():
+            item = self._article_media_row(parent_id, url)
+            if item is None:
+                self.begin_article_media_download({
+                    "url": url,
+                    "parent_id": parent_id,
+                    "output_path": str(paths[0].parent),
+                })
+                item = self._article_media_row(parent_id, url)
+            if item is None:
+                continue
+            saved_files = list(dict.fromkeys([
+                *list(item.data(0, ItemRoles.SavedFilesRole) or []),
+                *(str(path) for path in paths),
+            ]))
+            total_size = sum(Path(path).stat().st_size for path in saved_files if Path(path).is_file())
+            item.setText(
+                TreeColumn.SIZE,
+                format_file_size(total_size, self.config.get("general", {}).get("filesize_format", "binary")),
+            )
+            item.setData(0, ItemRoles.PathRole, str(paths[0].parent))
+            item.setData(0, ItemRoles.SavedFilesRole, saved_files)
+            item.setData(
+                0,
+                ItemRoles.SavedFileIdentitiesRole,
+                {str(path): saved_file_identity(path) for path in saved_files},
+            )
+            item.setData(0, ItemRoles.HaltedProgressRole, False)
+            bar = self.tw.itemWidget(item, TreeColumn.PROGRESS)
+            if bar is not None:
+                bar.setValue(100)
+                bar.setStyleSheet(progress_bar_stylesheet())
+            item.setData(TreeColumn.PROGRESS, ItemRoles.SortValueRole, 100)
+        self._repin_article_media_rows()
+
+    def queue_article_media_downloads(self, urls, output_path, parent_id):
+        urls = [str(url).strip() for url in (urls or []) if str(url).strip()]
+        if not urls:
+            return
+        original_links = self.te_link.toPlainText()
+        original_path = self.le_path.text()
+        blocker = QtCore.QSignalBlocker(self.te_link)
+        queued_count = 0
+        first_new_id = self.index
+        try:
+            self.te_link.setPlainText("\n".join(urls))
+            self.le_path.setText(str(output_path or original_path))
+            queued_count = self.button_add()
+        finally:
+            self.te_link.setPlainText(original_links)
+            self.le_path.setText(original_path)
+            del blocker
+        media_order = self._next_article_media_order(parent_id)
+        for row in range(self.tw.topLevelItemCount()):
+            item = self.tw.topLevelItem(row)
+            item_id = item.data(0, ItemRoles.IdRole)
+            if item_id is None or item_id < first_new_id:
+                continue
+            item.setData(0, ItemRoles.ArticleMediaParentRole, parent_id)
+            item.setData(0, ItemRoles.ArticleMediaOrderRole, media_order)
+            item.setText(TreeColumn.STATUS, "\u2b06\ufe0f")
+            media_order += 1
+        self._repin_article_media_rows()
+        if queued_count and self.dependencies_ready:
+            self.schedule_pending_downloads()
+
+    def show_article_oversize_warning(self, output_path, size_bytes):
+        if self.config.get("general", {}).get("suppress_article_oversize_warning", False):
+            return
+        size_mode = self.config.get("general", {}).get("filesize_format", "binary")
+        dialog = QtWidgets.QMessageBox(self)
+        dialog.setWindowTitle("Large article archive")
+        dialog.setIcon(QtWidgets.QMessageBox.Icon.Warning)
+        dialog.setText("This offline article archive will exceed 50 MB.")
+        dialog.setInformativeText(
+            f"{Path(output_path).name}\nEstimated size: {format_file_size(size_bytes, size_mode)}"
+        )
+        suppress = QtWidgets.QCheckBox("Suppress oversize warning")
+        dialog.setCheckBox(suppress)
+        dialog.setStandardButtons(QtWidgets.QMessageBox.StandardButton.Ok)
+        dialog.exec()
+        if suppress.isChecked():
+            self.cb_suppress_article_oversize_warning.setChecked(True)
+            self.config["general"]["suppress_article_oversize_warning"] = True
+            self.save_config()
 
     def active_worker_links(self):
         links = []
@@ -78,11 +271,32 @@ class AppRuntimeMixin:
         return scheduler_can_start(getattr(worker, "link", ""), self.active_worker_links())
 
     def start_worker_now(self, idx, worker):
+        from downloaders.webpage import is_known_article_publisher_url
+        from youtube_pipeline import prepare_youtube_subtitle_config
+
+        article_pipeline = bool(getattr(worker, "_webpage_retry", False)) or is_known_article_publisher_url(
+            worker.link
+        )
+        if article_pipeline:
+            prepared = worker.config
+        else:
+            prepared = prepare_youtube_subtitle_config(self, worker.link, worker.config)
+            if prepared is not None:
+                prepared = self.prepare_tv_movie_subtitle_config(worker.link, prepared)
+        if prepared is None:
+            self.to_dl.pop(idx, None)
+            worker.item.setText(TreeColumn.STATUS, "❌")
+            logger.info(f"Download ({idx}) cancelled before subtitle language selection.")
+            return False
+        worker.config = prepared
+        worker._active_download_count = lambda: len(self.workers)
+        worker.item.setData(0, ItemRoles.ConfigRole, prepared)
         self.to_dl.pop(idx, None)
         self.workers[idx] = worker
         self.connect_worker_signals(worker)
         self.pb_download.setEnabled(True)
         self.thread_pool.start(worker)
+        return True
 
     def schedule_pending_downloads(self):
         started = 0
@@ -92,8 +306,8 @@ class AppRuntimeMixin:
             for idx, worker in list(self.to_dl.items()):
                 if not self.can_start_worker_now(worker):
                     continue
-                self.start_worker_now(idx, worker)
-                started += 1
+                if self.start_worker_now(idx, worker):
+                    started += 1
                 made_progress = True
                 break
         return started
@@ -120,7 +334,7 @@ class AppRuntimeMixin:
 
     def install_cursor_tooltip(self, widget, text):
         widget.setToolTip("")
-        if isinstance(widget, (QtWidgets.QLabel, QtWidgets.QCheckBox, QtWidgets.QComboBox, QtWidgets.QPushButton)):
+        if isinstance(widget, (QtWidgets.QLabel, QtWidgets.QCheckBox, QtWidgets.QComboBox)):
             existing_style = widget.styleSheet().strip()
             dotted_style = f"border-bottom: 1px dotted {ui_color('border')}; padding-bottom: 1px;"
             if "border-bottom" not in existing_style:
@@ -133,9 +347,14 @@ class AppRuntimeMixin:
         if not hasattr(self, "_cursor_tooltip_filters"):
             self._cursor_tooltip_filters = []
         self._cursor_tooltip_filters.append(tooltip_filter)
+        return tooltip_filter
 
     def apply_color_theme(self):
         apply_application_theme()
+        if hasattr(self, "update_output_directory_history_button_size"):
+            self.update_output_directory_history_button_size()
+        if hasattr(self, "update_bottom_action_button_sizes"):
+            self.update_bottom_action_button_sizes()
         for widget in self.findChildren(QtWidgets.QWidget):
             apply_theme = getattr(widget, "apply_theme", None)
             if callable(apply_theme):
@@ -147,6 +366,12 @@ class AppRuntimeMixin:
                     widget.styleSheet(),
                 )
                 widget.setStyleSheet(style)
+        if hasattr(self, "apply_youtube_timestamp_thumbnail_style"):
+            self.apply_youtube_timestamp_thumbnail_style()
+        if hasattr(self, "apply_global_utc_filename_override"):
+            self.apply_global_utc_filename_override()
+        if hasattr(self, "apply_experimental_intro_trim_state"):
+            self.apply_experimental_intro_trim_state()
         if hasattr(self, "main_splitter"):
             self.main_splitter.setStyleSheet(splitter_stylesheet())
         if hasattr(self, "log_search_bar"):
@@ -174,7 +399,7 @@ class AppRuntimeMixin:
     def eventFilter(self, watched, event):
         if watched is self.tabs.tabBar() and event.type() == QtCore.QEvent.Type.MouseButtonPress:
             if not self.isMaximized() and not self.isFullScreen():
-                self._tab_switch_geometry = (self.pos(), self.size())
+                self._tab_switch_geometry = QtCore.QRect(self.geometry())
                 self.setMinimumSize(self.size())
                 self.setMaximumSize(self.size())
                 self._tab_switch_size_locked = True
@@ -218,7 +443,72 @@ class AppRuntimeMixin:
         self._download_sort_column = column
         self._download_sort_order = order
         self.tw.sortItems(column, order)
+        linked_count = self._repin_article_media_rows()
+        if linked_count:
+            logger.info(
+                f"Download list sorting ignored for {linked_count} embedded article media "
+                "row(s); each remains directly below its parent article."
+            )
         self.queue_repin_handoff_rows()
+
+    def _repin_article_media_rows(self):
+        groups = {}
+        for row in range(self.tw.topLevelItemCount()):
+            item = self.tw.topLevelItem(row)
+            parent_id = item.data(0, ItemRoles.ArticleMediaParentRole)
+            if parent_id is not None:
+                groups.setdefault(parent_id, []).append(item)
+        for parent_id, children in groups.items():
+            parent = next(
+                (
+                    self.tw.topLevelItem(row)
+                    for row in range(self.tw.topLevelItemCount())
+                    if self.tw.topLevelItem(row).data(0, ItemRoles.IdRole) == parent_id
+                ),
+                None,
+            )
+            if parent is None:
+                continue
+            children.sort(key=lambda item: item.data(0, ItemRoles.ArticleMediaOrderRole) or 0)
+            for offset, child in enumerate(children, start=1):
+                self._move_download_row(child, self.tw.indexOfTopLevelItem(parent) + offset)
+        return sum(len(children) for children in groups.values())
+
+    def _next_article_media_order(self, parent_id):
+        orders = [
+            self.tw.topLevelItem(row).data(0, ItemRoles.ArticleMediaOrderRole)
+            for row in range(self.tw.topLevelItemCount())
+            if self.tw.topLevelItem(row).data(0, ItemRoles.ArticleMediaParentRole) == parent_id
+        ]
+        return max((int(order) for order in orders if order is not None), default=-1) + 1
+
+    def _move_download_row(self, item, target_row):
+        source_row = self.tw.indexOfTopLevelItem(item)
+        if source_row < 0 or source_row == target_row:
+            return
+        progress = self.tw.itemWidget(item, TreeColumn.PROGRESS)
+        progress_state = None
+        if progress is not None:
+            progress_state = (
+                progress.minimum(),
+                progress.maximum(),
+                progress.value(),
+                progress.styleSheet(),
+                progress.isTextVisible(),
+            )
+            self.tw.removeItemWidget(item, TreeColumn.PROGRESS)
+            progress.deleteLater()
+        taken = self.tw.takeTopLevelItem(source_row)
+        if source_row < target_row:
+            target_row -= 1
+        self.tw.insertTopLevelItem(max(0, target_row), taken)
+        if progress_state is not None:
+            replacement = QtWidgets.QProgressBar()
+            replacement.setRange(progress_state[0], progress_state[1])
+            replacement.setValue(progress_state[2])
+            replacement.setStyleSheet(progress_state[3])
+            replacement.setTextVisible(progress_state[4])
+            self.tw.setItemWidget(taken, TreeColumn.PROGRESS, replacement)
 
     def queue_repin_handoff_rows(self):
         if getattr(self, "_handoff_repin_queued", False):
@@ -330,6 +620,8 @@ class AppRuntimeMixin:
             }
             previous_missing = set(item.data(0, ItemRoles.MissingFilesRole) or [])
             status = item.text(TreeColumn.STATUS)
+            if status not in ("\u2705", "Finished", "\u2753"):
+                continue
             download_id = item.data(0, ItemRoles.IdRole)
             for path in sorted(missing_files - previous_missing):
                 logger.info(f"Download ({download_id}) ({os.path.basename(path)}) no longer in output folder. Did you move/delete it?")
@@ -343,13 +635,13 @@ class AppRuntimeMixin:
 
     def update_tab_action_buttons(self, index=None):
         if self._tab_switch_geometry:
-            old_pos, old_size = self._tab_switch_geometry
+            old_geometry = QtCore.QRect(self._tab_switch_geometry)
         else:
-            old_size = self.size()
-            old_pos = self.pos()
+            old_geometry = QtCore.QRect(self.geometry())
         current_tab = self.tabs.tabText(self.tabs.currentIndex())
         show_download_actions = current_tab == "Downloads"
         show_log_actions = current_tab == "Log"
+        show_options_actions = current_tab == "Options"
 
         def set_action_visible(button, visible):
             button.setVisible(visible)
@@ -362,15 +654,16 @@ class AppRuntimeMixin:
         set_action_visible(self.pb_download, show_download_actions)
         set_action_visible(self.pb_print_log, show_log_actions)
         set_action_visible(self.pb_copy_log, show_log_actions)
+        set_action_visible(self.pb_toggle_all_options, show_options_actions)
         self.horizontalLayout_2.invalidate()
-        self.setMinimumSize(0, 0)
+        if not self._tab_switch_size_locked:
+            self.setMinimumSize(0, 0)
 
         def restore_tab_switch_geometry():
             if self.isMaximized() or self.isFullScreen():
                 return
-            if self.size() != old_size:
-                self.resize(old_size)
-                self.move(old_pos)
+            if self.geometry() != old_geometry:
+                self.setGeometry(old_geometry)
             if self._tab_switch_size_locked:
                 self.setMinimumSize(0, 0)
                 self.setMaximumSize(16777215, 16777215)

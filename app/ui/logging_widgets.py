@@ -8,6 +8,17 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from color_theme import log_color
 
+
+def _is_third_party_debug_noise(record):
+    if record.levelno > logging.DEBUG:
+        return False
+    name = str(record.name or "").casefold()
+    module = str(record.module or "").casefold()
+    return name.startswith(("gallery_dl", "urllib3", "requests")) or module in {
+        "connectionpool",
+        "output",
+    }
+
 class CenterDelegate(QtWidgets.QStyledItemDelegate):
     """Forces center alignment on all columns including col 0."""
     def initStyleOption(self, option, index):
@@ -97,10 +108,27 @@ class HtmlFormatter(logging.Formatter):
             protect_inline_filename,
             protected_message,
         )
+        media_suffix = r'(?:mp4|m4v|mov|mkv|webm|avi|mp3|m4a|flac|wav|ogg|opus)'
+        for pattern in (
+            rf'(?P<prefix>Episodic filename applied: )(?P<filename>.+?\.{media_suffix})$',
+            rf'(?P<prefix>Embedded TV/movie metadata into )(?P<filename>.+?\.{media_suffix})(?P<suffix>\.)$',
+            rf'(?P<prefix>MP4 metadata embedding failed for )(?P<filename>.+?\.{media_suffix})(?P<suffix>: .+)$',
+            rf'(?P<prefix>Subtitle retrieval complete: embedded .+? subtitles into )(?P<filename>.+?\.{media_suffix})(?P<suffix>\.)$',
+            rf'(?P<prefix>Experimental intro removal: .+? (?:detected in|in|retained:) )(?P<filename>.+?\.{media_suffix})(?P<suffix>\.)$',
+            rf'(?P<prefix>Experimental intro removal: opening .+? removed in )(?P<filename>.+?\.{media_suffix})(?P<suffix> \(\d+ ms safety margin\); original retained\.)$',
+            r'(?P<prefix>Episode Detection matched [^:]+: )(?P<filename>.+)$',
+        ):
+            protected_message = re.sub(
+                pattern,
+                protect_inline_filename,
+                protected_message,
+            )
 
         msg = color_terms(
             protected_message,
             [
+                (r'(?i:\bmatching external subtitle not found\b)', error_color),
+                (r'(?i:\bqualifying splash not detected\b)', error_color),
                 (r'Unsupported URL', error_color),
                 (r'not a valid URL', error_color),
                 (r'ERROR:', error_color),
@@ -111,19 +139,27 @@ class HtmlFormatter(logging.Formatter):
                 (r'(?i:\bunable\b)', error_color),
                 (r'(?i:\bincomplete\b)', error_color),
                 (r'(?i:\brejected\b)', error_color),
-                (r'(?i:\bnot found\b)', error_color),
+                (r'(?i:\b(?:could not be|cannot be|was not|were not|not) found\b)', error_color),
+                (r'(?i:\bcapture found no HLS manifest\.?)', error_color),
+                (r'(?i:\bfound no playable manifest\.?)', error_color),
+                (r'(?i:\bfound no manifest\b)', error_color),
                 (r'(?i:\bnot installed\b)', error_color),
+                (r'(?i:cannot be downloaded)', error_color),
+                (r'(?i:JavaScript disabled)', alert_color),
                 (r'\bALERT:', alert_color),
                 (r'(?i:this program does not have permission)', alert_color),
                 (r'(?i:SponsorBlock)', alert_color),
+                (r'(?i:Timestamp thumbnail)', alert_color),
                 (r'(?i:\bSkipping\b)', alert_color),
                 (r'(?i:continuing\.\.\.)', alert_color),
                 (r'(?i:\bhanded off\b)', alert_color),
                 (r'(?i:\btesting\b)', alert_color),
+                (r'(?i:\bstill capturing\b)', alert_color),
                 (r'(?i:\breplacing\b)', alert_color),
                 (r'(?i:\bretrying\b)', alert_color),
                 (r'(?i:\bresuming\b)', alert_color),
                 (r'(?i:shorter than expected)', alert_color),
+                (r'(?i:\[truncated; print log to output for full line\])', alert_color),
                 (r'(?i:\bmove\b)', alert_color),
                 (r'(?i:\bsleep(?:ing)?\b)', alert_color),
                 (r'(?i:\bupdate successful\b)', success_color),
@@ -132,7 +168,8 @@ class HtmlFormatter(logging.Formatter):
                 (r'(?i:\bdelete\b)', error_color),
                 (r'(?i:\binstalling\b)', alert_color),
                 (r'(?i:\b(updating|update)\b)', alert_color),
-                (r'(?i:\b(installed|updated|successfully|successful|succeeded|finished|complete|completed|retrieved|detected|found)\b)', success_color),
+                (r'(?i:\bcomplete(?=\s+browser HTTP\(S\) traffic))', text_color),
+                (r'(?i:\b(installed|updated|successfully|successful|succeeded|finished|complete|completed|retrieved|detected|found|matched)\b)', success_color),
                 (r'(?i:\brestored\b)', success_color),
                 (r'(?i:\baccepted\b)', success_color),
                 (r'(?i:\benabled\b)', success_color),
@@ -267,7 +304,7 @@ class HtmlFormatter(logging.Formatter):
             display_name = f"({filename})" if wrap else filename
             msg = msg.replace(
                 f"__RAZORBEAM_OUTPUT_FILENAME_{i}__",
-                f'</font><font color="{log_color("metadata")}">{html_lib.escape(display_name)}</font><font color="{text_color}">',
+                f'</font><font color="{text_color}">{html_lib.escape(display_name)}</font><font color="{text_color}">',
             )
         
         html = (
@@ -354,7 +391,11 @@ class LogStringHandler(logging.Handler, QtCore.QObject):
         return message
 
     def emit(self, record):
+        if _is_third_party_debug_noise(record):
+            return
         message = record.getMessage()
+        if message.startswith("RBD_VERBOSE_DETAIL "):
+            return
         if " ETA " in message:
             return
         if re.match(r"^Sleeping \d+(?:\.\d+)? seconds \((?:download|extractor|request)\)$", message):
@@ -426,9 +467,62 @@ class LogTextBrowser(QtWidgets.QTextBrowser):
         if should_scroll:
             QtCore.QTimer.singleShot(0, self._scroll_to_bottom)
 
+    def _url_at(self, position):
+        href = self.anchorAt(position)
+        if href:
+            return QtCore.QUrl(href)
+        cursor = self.cursorForPosition(position)
+        for move in (None, QtGui.QTextCursor.MoveOperation.PreviousCharacter):
+            probe = QtGui.QTextCursor(cursor)
+            if move is not None and not probe.movePosition(move):
+                continue
+            probe.movePosition(
+                QtGui.QTextCursor.MoveOperation.NextCharacter,
+                QtGui.QTextCursor.MoveMode.KeepAnchor,
+            )
+            href = probe.charFormat().anchorHref()
+            if href:
+                return QtCore.QUrl(href)
+        return QtCore.QUrl()
+
+    def _copy_context_text(self, position):
+        cursor = self.textCursor()
+        if not cursor.hasSelection():
+            cursor = self.cursorForPosition(position)
+            cursor.select(QtGui.QTextCursor.SelectionType.LineUnderCursor)
+        text = cursor.selectedText().replace("\u2029", "\n")
+        if text:
+            QtGui.QGuiApplication.clipboard().setText(text)
+
+    @staticmethod
+    def _copy_url(url):
+        if url.isValid() and not url.isEmpty():
+            QtGui.QGuiApplication.clipboard().setText(url.toString())
+
     def contextMenuEvent(self, event):
-        menu = self.createStandardContextMenu(event.pos())
-        url = QtCore.QUrl(self.anchorAt(event.pos()))
+        position = event.pos()
+        url = self._url_at(position)
+        cursor = self.textCursor()
+        context_cursor = self.cursorForPosition(position)
+        context_cursor.select(QtGui.QTextCursor.SelectionType.LineUnderCursor)
+
+        menu = QtWidgets.QMenu(self)
+        copy_action = menu.addAction("Copy")
+        copy_action.setShortcut(QtGui.QKeySequence.StandardKey.Copy)
+        copy_action.setEnabled(cursor.hasSelection() or bool(context_cursor.selectedText()))
+        copy_action.triggered.connect(
+            lambda _checked=False, p=position: self._copy_context_text(p)
+        )
+        copy_link_action = menu.addAction("Copy Link Location")
+        copy_link_action.setEnabled(url.isValid() and not url.isEmpty())
+        copy_link_action.triggered.connect(
+            lambda _checked=False, u=QtCore.QUrl(url): self._copy_url(u)
+        )
+        menu.addSeparator()
+        select_all_action = menu.addAction("Select All")
+        select_all_action.setShortcut(QtGui.QKeySequence.StandardKey.SelectAll)
+        select_all_action.triggered.connect(self.selectAll)
+
         if url.isLocalFile():
             path = os.path.normpath(url.toLocalFile())
             if path:

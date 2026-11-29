@@ -143,6 +143,9 @@ def download_archive_thread(worker, logger) -> bool:
                         raise RuntimeError("User cancelled download.")
                     if chunk:
                         output.write(chunk)
+                        active_count = getattr(worker, "_active_download_count", None)
+                        if callable(active_count) and active_count() > 1:
+                            sleep_interruptibly(worker, 0.025)
             saved_files.append(out_path)
             worker.signals.progress.emit(worker.item, [
                 (TreeColumn.PROGRESS, f"{index / len(media_items) * 100:.1f}%"),

@@ -56,6 +56,14 @@ class CursorTooltipFilter(QtCore.QObject):
         self.tooltip_text = f" {tooltip_text} "
         self.popup = None
 
+    def set_text(self, tooltip_text):
+        self.tooltip_text = f" {tooltip_text} " if tooltip_text else ""
+        if self.popup is not None:
+            self.popup.setText(self.tooltip_text)
+            self.popup.adjustSize()
+            if not self.tooltip_text:
+                self.popup.hide()
+
     def ensure_popup(self):
         if self.popup is not None:
             return
@@ -76,12 +84,14 @@ class CursorTooltipFilter(QtCore.QObject):
 
     def eventFilter(self, watched, event):
         if event.type() in (QtCore.QEvent.Type.Enter, QtCore.QEvent.Type.MouseMove):
+            if not self.tooltip_text:
+                return False
             self.ensure_popup()
             if event.type() == QtCore.QEvent.Type.MouseMove:
                 global_pos = watched.mapToGlobal(event.position().toPoint())
             else:
                 global_pos = QtGui.QCursor.pos()
-            self.popup.move(global_pos + QtCore.QPoint(12, 18))
+            self.popup.move(global_pos + QtCore.QPoint(22, 22))
             self.popup.adjustSize()
             if not self.popup.isVisible():
                 self.popup.show()
@@ -140,6 +150,7 @@ class NoWheelComboBox(QtWidgets.QComboBox):
     def apply_theme(self):
         self.setStyleSheet(
             f"QComboBox {{ color: {ui_color('text')}; selection-color: {ui_color('text')}; selection-background-color: {ui_color('accent')}; }}"
+            f"QComboBox:disabled {{ color: {ui_color('disabled_control')}; }}"
             f"QComboBox QAbstractItemView {{ color: {ui_color('text')}; selection-color: {ui_color('text')}; selection-background-color: {ui_color('accent')}; }}"
         )
 

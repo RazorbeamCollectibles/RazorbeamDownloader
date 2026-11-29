@@ -21,7 +21,14 @@ def _claim_single_instance():
     if not _SINGLE_INSTANCE_HANDLE:
         return
     if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
-        sys.exit(0)
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        hwnd = user32.FindWindowW(None, "Razorbeam Downloader")
+        if hwnd:
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            user32.SetForegroundWindow(hwnd)
+            sys.exit(0)
+        # A prior process can outlive its closed Qt window while a background
+        # request unwinds. It must not make every later launch exit invisibly.
 
 
 _claim_single_instance()
@@ -100,9 +107,11 @@ from clipboard_url_mixin import ClipboardUrlMixin
 from app_ui_builder import build_main_window_ui, setup_base_window_ui
 from app_bindings_mixin import AppBindingsMixin
 from app_runtime_mixin import AppRuntimeMixin
+from application_update_mixin import ApplicationUpdateMixin
+from tv_movies_ui import TVMoviesMixin
 from utils import RESOURCE_ROOT, ROOT
 
-__version__ = ""
+__version__ = "1.5.0"
 _CRASH_LOG = open(ROOT / "crash.log", "a", encoding="utf-8", buffering=1)
 faulthandler.enable(file=_CRASH_LOG, all_threads=True)
 logging.basicConfig(
@@ -115,7 +124,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-class MainWindow(AppRuntimeMixin, AppBindingsMixin, LogOptionsMixin, AppStateMixin, DependencyActionsMixin, DownloadListMixin, QueueActionsMixin, SiteDialogsMixin, ClipboardUrlMixin, QtWidgets.QMainWindow):
+class MainWindow(ApplicationUpdateMixin, TVMoviesMixin, AppRuntimeMixin, AppBindingsMixin, LogOptionsMixin, AppStateMixin, DependencyActionsMixin, DownloadListMixin, QueueActionsMixin, SiteDialogsMixin, ClipboardUrlMixin, QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
         setup_base_window_ui(self)
@@ -133,6 +142,8 @@ class MainWindow(AppRuntimeMixin, AppBindingsMixin, LogOptionsMixin, AppStateMix
         self.startup_cookie_browser = None
         self.startup_run_on_startup_requested = None
         self.base_app_font_size = self.font().pointSize()
+        self.app_version = __version__
+        self._available_application_update = None
         if self.base_app_font_size <= 0:
             self.base_app_font_size = 9
         self.log_font_size = 9
@@ -166,5 +177,24 @@ if __name__ == "__main__":
     app.setStyle("Fusion")
     apply_application_theme(app)
 
-    window = MainWindow()
+    try:
+        window = MainWindow()
+    except Exception:
+        logger.exception("Razorbeam Downloader failed during startup.")
+        _CRASH_LOG.flush()
+        QtWidgets.QMessageBox.critical(
+            None,
+            "Razorbeam Downloader startup failed",
+            "RBD could not finish starting. Details were written to app\\debug.log.",
+        )
+        raise
+
+    def ensure_startup_window_visible():
+        if not window.isVisible() or window.isMinimized():
+            window.showNormal()
+        window.raise_()
+        window.activateWindow()
+
+    ensure_startup_window_visible()
+    QtCore.QTimer.singleShot(100, ensure_startup_window_visible)
     sys.exit(app.exec())

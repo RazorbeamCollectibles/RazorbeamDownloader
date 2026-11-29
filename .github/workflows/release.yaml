@@ -3,8 +3,13 @@ name: Release
 on:
   workflow_dispatch:
     inputs:
+      version:
+        description: "Release tag, for example v1.5.0"
+        required: true
+        type: string
+        default: "v1.5.0"
       nightly:
-        description: 'nightly'
+        description: "Build or update the nightly prerelease"
         type: boolean
         default: false
 
@@ -21,57 +26,97 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: 'pip' 
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
 
       - name: Install dependencies
+        shell: pwsh
         run: |
-          pip install -r requirements.txt
-          pip install -U "https://github.com/yt-dlp/Pyinstaller-Builds/releases/download/2025.09.13.221251/pyinstaller-6.16.0-py3-none-win_amd64.whl"
+          uv pip install --system -r requirements.txt
+          uv pip install --system pyinstaller
 
       - name: Set version
-        working-directory: ./app
-        shell: bash
+        shell: pwsh
         run: |
-          short_sha=$(git rev-parse --short HEAD)
-          current_date=$(date +%Y.%m.%d)
+          $shortSha = (git rev-parse --short HEAD).Trim()
+          $nightly = '${{ github.event.inputs.nightly }}' -eq 'true'
+          $requestedTag = '${{ github.event.inputs.version }}'.Trim()
 
-          if [[ "${{ github.event.inputs.nightly }}" == 'true' ]]; then
-            version=$short_sha
-          else
-            version=$current_date
-          fi
+          if ($nightly) {
+            $tag = 'nightly'
+            $appVersion = "nightly-$shortSha"
+          } else {
+            if ($requestedTag -notmatch '^v\d+\.\d+\.\d+$') {
+              throw "Release version must use vMAJOR.MINOR.PATCH format."
+            }
+            $tag = $requestedTag
+            $appVersion = $requestedTag.Substring(1)
+          }
 
-          sed -i "s/^__version__.*/__version__ = \"$version\"/" ./app.py
+          $appFile = 'app/app.py'
+          (Get-Content -LiteralPath $appFile) `
+            -replace '^__version__\s*=.*$', "__version__ = `"$appVersion`"" |
+            Set-Content -LiteralPath $appFile -Encoding UTF8
 
-          echo "Date $current_date"
-          echo "SHA $short_sha"
-          echo "version $version"
+          "TAG_NAME=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "APP_VERSION=$appVersion" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "SHORT_SHA=$shortSha" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "SOURCE_ARCHIVE=RazorbeamDownloader-$tag-python-source.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-          echo "TAG_NAME=$version" >> $GITHUB_ENV
-          echo "SHORT_SHA=$short_sha" >> $GITHUB_ENV
-          echo "CURRENT_DATE=$current_date" >> $GITHUB_ENV
+      - name: Run smoke tests
+        run: python -B scripts/smoke_tests.py
 
-      - name: Build application
-        working-directory: ./app
+      - name: Build standalone executable
+        shell: pwsh
         run: |
-          pyinstaller --name=RazorbeamDownloader --clean -y app.py --icon ./assets/razorbeam.ico --add-data "config.example.toml;." --add-data "assets;assets" --noconsole
-          Compress-Archive -Path dist/* -DestinationPath ./RazorbeamDownloader-win64.zip
+          pyinstaller `
+            --name RazorbeamDownloader `
+            --clean `
+            --noconfirm `
+            --onefile `
+            --noconsole `
+            --icon app/assets/razorbeam.ico `
+            --add-data "app/config.example.toml;." `
+            --add-data "app/assets;assets" `
+            --add-data "app/downloaders/http_toolkit_proxy_helper.js;downloaders" `
+            --add-data "app/downloaders/suno_capture.js;downloaders" `
+            app/app.py
+
+      - name: Build tracked-source archive
+        shell: pwsh
+        run: |
+          $staging = Join-Path $env:RUNNER_TEMP 'RazorbeamDownloader-source'
+          New-Item -ItemType Directory -Path $staging -Force | Out-Null
+          foreach ($file in (git ls-files)) {
+            $destination = Join-Path $staging $file
+            $parent = Split-Path -Parent $destination
+            if ($parent) {
+              New-Item -ItemType Directory -Path $parent -Force | Out-Null
+            }
+            Copy-Item -LiteralPath $file -Destination $destination -Force
+          }
+          Compress-Archive -Path "$staging\*" -DestinationPath $env:SOURCE_ARCHIVE -Force
 
       - uses: softprops/action-gh-release@v2
         if: ${{ github.event.inputs.nightly == 'true' }}
         with:
           tag_name: nightly
-          body: nightly build - ${{ env.CURRENT_DATE }} - [${{ env.SHORT_SHA }}](${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }})
+          body: Nightly build [${{ env.SHORT_SHA }}](${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }})
           generate_release_notes: false
           draft: false
           prerelease: true
           files: |
-            ./app/RazorbeamDownloader-win64.zip
-            
+            ./dist/RazorbeamDownloader.exe
+            ./${{ env.SOURCE_ARCHIVE }}
+
       - uses: softprops/action-gh-release@v2
         if: ${{ github.event.inputs.nightly == 'false' }}
         with:
@@ -80,4 +125,5 @@ jobs:
           draft: false
           prerelease: false
           files: |
-            ./app/RazorbeamDownloader-win64.zip
+            ./dist/RazorbeamDownloader.exe
+            ./${{ env.SOURCE_ARCHIVE }}

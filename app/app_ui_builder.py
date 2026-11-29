@@ -10,12 +10,13 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from color_theme import (
     LOG_COLOR_DEFS,
     UI_COLOR_DEFS,
-    progress_bar_stylesheet,
     search_bar_stylesheet,
     splitter_stylesheet,
     ui_color,
 )
 from sponsorblock import CATEGORY_DEFS as SPONSORBLOCK_CATEGORY_DEFS
+from subtitle_options import populate_subtitle_language_combo
+from tv_movies_ui import EpisodicFilenameOptionsWidget
 from ui.logging_widgets import CenterDelegate, HtmlFormatter, LogStringHandler, LogTextBrowser, SessionTextLogHandler
 from ui.option_widgets import CollapsibleSection, HexColorControl, NoWheelComboBox, SelectAllDoubleSpinBox, SelectAllSpinBox
 from utils import ItemRoles, TreeColumn, saved_file_identity
@@ -83,7 +84,29 @@ class DownloadTreeWidget(QtWidgets.QTreeWidget):
         return QtCore.Qt.DropAction.CopyAction
 
 
+class StableTabBar(QtWidgets.QTabBar):
+    TAB_HEIGHT = 28
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        return QtCore.QSize(hint.width(), self.TAB_HEIGHT)
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        return QtCore.QSize(hint.width(), self.TAB_HEIGHT)
+
+    def tabSizeHint(self, index):
+        hint = super().tabSizeHint(index)
+        return QtCore.QSize(hint.width(), self.TAB_HEIGHT)
+
+
 class StableTabWidget(QtWidgets.QTabWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        tab_bar = StableTabBar(self)
+        tab_bar.setFixedHeight(StableTabBar.TAB_HEIGHT)
+        self.setTabBar(tab_bar)
+
     def sizeHint(self):
         return QtCore.QSize(0, 0)
 
@@ -112,11 +135,26 @@ def setup_base_window_ui(self) -> None:
     self.lb_path.setMinimumSize(QtCore.QSize(0, 0))
     self.pb_path = QtWidgets.QPushButton("Browse...", self.gb_params)
     self.pb_path.setObjectName("pb_path")
+    self.pb_path_history = QtWidgets.QToolButton(self.gb_params)
+    self.pb_path_history.setObjectName("pb_path_history")
+    self.pb_path_history.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+    self.pb_path_history.setIcon(
+        self.style().standardIcon(QtWidgets.QStyle.StandardPixmap.SP_ArrowDown)
+    )
+    self.pb_path_history.setToolTip("Recent output directories")
+    self.output_directory_history_menu = QtWidgets.QMenu(self.pb_path_history)
+    self.output_directory_history_menu.setLayoutDirection(
+        QtCore.Qt.LayoutDirection.RightToLeft
+    )
+    self.output_directory_history_menu.setContextMenuPolicy(
+        QtCore.Qt.ContextMenuPolicy.CustomContextMenu
+    )
+    self.pb_path_history.setMenu(self.output_directory_history_menu)
     self.pb_add = QtWidgets.QPushButton(self.gb_params)
     self.pb_add.setObjectName("pb_add")
     self.le_path = QtWidgets.QLineEdit(self.gb_params)
     self.le_path.setObjectName("le_path")
-    self.le_path.setReadOnly(True)
+    self.le_path.setReadOnly(False)
     self.lb_link = QtWidgets.QLabel("URL(s)", self.gb_params)
     self.lb_link.setObjectName("lb_link")
     self.lb_link.setMinimumSize(QtCore.QSize(0, 0))
@@ -129,9 +167,10 @@ def setup_base_window_ui(self) -> None:
     self.gridLayout.addWidget(self.te_link, 0, 1, 1, 4)
     self.gridLayout.addWidget(self.lb_path, 2, 0, 1, 1)
     self.gridLayout.addWidget(self.le_path, 2, 1, 1, 1)
-    self.gridLayout.addWidget(self.pb_path, 2, 2, 1, 1)
+    self.gridLayout.addWidget(self.pb_path_history, 2, 2, 1, 1)
     self.gridLayout.addWidget(self.dd_preset, 2, 3, 1, 1)
     self.gridLayout.addWidget(self.pb_add, 2, 4, 1, 1)
+    self.gridLayout.addWidget(self.pb_path, 2, 5, 1, 1)
     self.gridLayout.setColumnStretch(0, 1)
     self.gridLayout.setColumnStretch(1, 5)
     self.gridLayout.setColumnStretch(2, 1)
@@ -186,8 +225,10 @@ def build_main_window_ui(self) -> None:
     # Re-span le_path and keep an explicit browse button.
     self.gridLayout.removeWidget(self.le_path)
     self.gridLayout.removeWidget(self.pb_path)
+    self.gridLayout.removeWidget(self.pb_path_history)
     self.gridLayout.addWidget(self.le_path, 2, 1, 1, 3)
-    self.gridLayout.addWidget(self.pb_path, 2, 4, 1, 1)
+    self.gridLayout.addWidget(self.pb_path_history, 2, 4, 1, 1)
+    self.gridLayout.addWidget(self.pb_path, 2, 5, 1, 1)
     self.pb_path.setText("Browse...")
     self.pb_path.show()
     self.pb_clear.hide()
@@ -210,28 +251,36 @@ def build_main_window_ui(self) -> None:
         self.horizontalLayout_2.indexOf(self.pb_download),
         self.pb_copy_log,
     )
+    self.pb_toggle_all_options = QtWidgets.QPushButton("Show all")
+    self.horizontalLayout_2.insertWidget(
+        self.horizontalLayout_2.indexOf(self.pb_download),
+        self.pb_toggle_all_options,
+    )
+    self.horizontalLayout_2.removeItem(self.horizontalSpacer_2)
+    self.horizontalLayout_2.addItem(self.horizontalSpacer_2)
     self.bottom_action_spacer = QtWidgets.QWidget()
-    self.bottom_action_spacer.setFixedSize(1, 36)
     self.horizontalLayout_2.insertWidget(0, self.bottom_action_spacer)
     self.horizontalLayout_2.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
-    for action_button in (self.pb_clear_downloads, self.pb_print_log, self.pb_copy_log, self.pb_download):
+    for action_button in (self.pb_clear_downloads, self.pb_download, self.pb_print_log, self.pb_copy_log, self.pb_toggle_all_options):
         size_policy = action_button.sizePolicy()
         size_policy.setRetainSizeWhenHidden(False)
         action_button.setSizePolicy(size_policy)
     bottom_action_buttons = (
         self.pb_clear_downloads,
+        self.pb_download,
         self.pb_print_log,
         self.pb_copy_log,
-        self.pb_download,
+        self.pb_toggle_all_options,
     )
     self.bottom_action_buttons = bottom_action_buttons
     bottom_action_width = max(128, *(button.sizeHint().width() + 18 for button in bottom_action_buttons))
     bottom_action_height = max(30, *(button.sizeHint().height() + 8 for button in bottom_action_buttons))
+    self.bottom_action_spacer.setFixedSize(1, bottom_action_height)
     for action_button in bottom_action_buttons:
-        action_button.setMinimumSize(bottom_action_width, bottom_action_height)
-        action_button.setMaximumWidth(bottom_action_width)
+        action_button.setFixedSize(bottom_action_width, bottom_action_height)
         action_button.setProperty("rbVisibleMinimumWidth", bottom_action_width)
         action_button.setProperty("rbVisibleMaximumWidth", bottom_action_width)
+        self.horizontalLayout_2.setAlignment(action_button, QtCore.Qt.AlignmentFlag.AlignVCenter)
     self.te_link.setPlaceholderText("Paste your links here!")
 
     self.options_widget = QtWidgets.QWidget()
@@ -243,9 +292,6 @@ def build_main_window_ui(self) -> None:
     self.options_outer_layout = QtWidgets.QVBoxLayout(self.options_widget)
     self.options_outer_layout.setContentsMargins(8, 8, 8, 8)
     self.options_outer_layout.setSpacing(6)
-    self.pb_toggle_all_options = QtWidgets.QPushButton("Show all")
-    self.options_outer_layout.addWidget(self.pb_toggle_all_options, 0, QtCore.Qt.AlignmentFlag.AlignRight)
-
     self.options_scroll = QtWidgets.QScrollArea()
     self.options_scroll.setWidgetResizable(True)
     self.options_scroll.setMinimumSize(0, 0)
@@ -264,12 +310,112 @@ def build_main_window_ui(self) -> None:
     self.options_outer_layout.addWidget(self.options_scroll)
     self.option_sections = []
 
+    self.cb_experimental_intro_trim = QtWidgets.QCheckBox(
+        "Remove intros"
+    )
+    self.install_cursor_tooltip(
+        self.cb_experimental_intro_trim,
+        "Edits out any site intros or splashes in the beginning. Safety margin can be increased below.",
+    )
+    self.lbl_experimental_intro_trim_margin = QtWidgets.QLabel("Intro trim safety margin:")
+    self.dd_experimental_intro_trim_margin = NoWheelComboBox()
+    for label, milliseconds in (
+        ("250 ms", 250),
+        ("500 ms", 500),
+        ("750 ms", 750),
+        ("1000 ms", 1000),
+        ("1250 ms", 1250),
+    ):
+        self.dd_experimental_intro_trim_margin.addItem(label, milliseconds)
+    intro_margin_tooltip = (
+        "Removes this much additional video after the detected end of a site intro."
+    )
+    self.experimental_intro_margin_label_tooltip_filter = self.install_cursor_tooltip(
+        self.lbl_experimental_intro_trim_margin,
+        intro_margin_tooltip,
+    )
+    self.experimental_intro_margin_tooltip_filter = self.install_cursor_tooltip(
+        self.dd_experimental_intro_trim_margin,
+        intro_margin_tooltip,
+    )
     self.cb_shutdown = QtWidgets.QCheckBox("Close program after completion")
     self.cb_extract_clipboard_urls = QtWidgets.QCheckBox("Automatically extract URLs from clipboard")
     self.cb_autostart = QtWidgets.QCheckBox("Start download as soon as link is entered")
-    self.cb_remember_window_position = QtWidgets.QCheckBox("Remember window position")
+    self.cb_batch_download_folders = QtWidgets.QCheckBox(
+        "Place batch downloads in individual folders"
+    )
+    self.cb_remember_window_position = QtWidgets.QCheckBox("Restore window position")
     self.cb_ontop = QtWidgets.QCheckBox("Always on top")
     self.cb_run_on_startup = QtWidgets.QCheckBox("Run program on startup")
+    self.cb_enable_catalog = QtWidgets.QCheckBox("Enable catalog")
+    self.install_cursor_tooltip(
+        self.cb_enable_catalog,
+        "When a download has been added, catalog the uploader to appdata as .json for fast retrieval, and add shortcut to UI.",
+    )
+    self.cb_catalog_blur_sensitive_default = QtWidgets.QCheckBox(
+        "Blur sensitive entries by default"
+    )
+    self.install_cursor_tooltip(
+        self.cb_catalog_blur_sensitive_default,
+        "Automatically blur sensitive catalog entries when they are first displayed.",
+    )
+    self.cb_catalog_double_click_full_post = QtWidgets.QCheckBox(
+        "Double-click social media entry to see full post"
+    )
+    self.install_cursor_tooltip(
+        self.cb_catalog_double_click_full_post,
+        "When disabled, double-clicking shows the media alone with no context.",
+    )
+    self.catalog_platforms_widget = QtWidgets.QWidget()
+    self.catalog_platforms_layout = QtWidgets.QVBoxLayout(self.catalog_platforms_widget)
+    self.catalog_platforms_layout.setContentsMargins(0, 0, 0, 0)
+    self.catalog_platforms_layout.setSpacing(4)
+    self.catalog_platform_controls = {}
+    self.cb_episode_detection = QtWidgets.QCheckBox("Episode Detection")
+    self.install_cursor_tooltip(
+        self.cb_episode_detection,
+        "Automatically interprets season and episode data.",
+    )
+    self.cb_retrieve_subtitles = QtWidgets.QCheckBox(
+        "Retrieve and embed subtitle file into .mp4 file"
+    )
+    self.install_cursor_tooltip(
+        self.cb_retrieve_subtitles,
+        "Find a matching subtitle and embed it into supported MP4 media.",
+    )
+    self.lbl_tv_movie_subtitle_language = QtWidgets.QLabel("TV/movie subtitle language:")
+    self.dd_tv_movie_subtitle_language = NoWheelComboBox()
+    populate_subtitle_language_combo(self.dd_tv_movie_subtitle_language)
+    self.tv_movie_filename_options = EpisodicFilenameOptionsWidget(self)
+    self.cb_youtube_download_full_playlist = QtWidgets.QCheckBox(
+        "Download full playlist when found in URL"
+    )
+    self.cb_article_dark_mode = QtWidgets.QCheckBox("Use dark mode for articles")
+    self.cb_article_embed_social_media = QtWidgets.QCheckBox("Embed full social media")
+    self.cb_article_download_social_media = QtWidgets.QCheckBox(
+        "Always download embedded social media separately"
+    )
+    self.pb_article_social_replies = QtWidgets.QPushButton("Social media replies: 5")
+    self.install_cursor_tooltip(
+        self.pb_article_social_replies,
+        "Set how many replies and their media are included in social-media webpage archives.",
+    )
+    self.pb_article_include_comments = QtWidgets.QPushButton("Comment section: Off")
+    self.install_cursor_tooltip(
+        self.pb_article_include_comments,
+        "For articles.",
+    )
+    self.pb_article_include_reviews = QtWidgets.QPushButton("Reviews: Off")
+    self.install_cursor_tooltip(
+        self.pb_article_include_reviews,
+        "For eCommerce sites.",
+    )
+    self.cb_suppress_article_oversize_warning = QtWidgets.QCheckBox("Suppress oversize warning")
+    self.cb_suppress_article_count_warning = QtWidgets.QCheckBox("Suppress >25 entry warning")
+    self.install_cursor_tooltip(
+        self.cb_suppress_article_count_warning,
+        "Stops the large HTML warning for reply, comment, and review limits above 25.",
+    )
     self.lbl_font_size = QtWidgets.QLabel("Font size")
     self.install_cursor_tooltip(self.lbl_font_size, "Log can be adjusted with Ctrl+Scroll Wheel.")
     self.dd_font_size = NoWheelComboBox()
@@ -303,6 +449,11 @@ def build_main_window_ui(self) -> None:
         self.cb_sadpanda_disable_date,
         "Downloads continuing past midnight will no longer break file order.",
     )
+    self.cb_archive_org_disable_date = QtWidgets.QCheckBox("Archive.org: Disable date")
+    self.install_cursor_tooltip(
+        self.cb_archive_org_disable_date,
+        "Useful for objects that already have a date.",
+    )
     self.lbl_filename_character_limit = QtWidgets.QLabel("Character limit")
     self.sb_filename_character_limit = SelectAllSpinBox()
     self.sb_filename_character_limit.setRange(0, 999)
@@ -311,16 +462,16 @@ def build_main_window_ui(self) -> None:
     self.sb_filename_character_limit.setFixedWidth(85)
     self.install_cursor_tooltip(
         self.lbl_filename_character_limit,
-        "Value between 25 and 180 due to File Explorer constraints.",
+        "Maximum complete filename length before the extension. Long output paths may reduce it further.",
     )
     self.install_cursor_tooltip(
         self.sb_filename_character_limit,
-        "Value between 25 and 180 due to File Explorer constraints.",
+        "Maximum complete filename length before the extension. Long output paths may reduce it further.",
     )
     self.cb_4chan_filename = QtWidgets.QCheckBox("Only use uploader's original filename")
-    self.install_cursor_tooltip(
+    self.global_utc_4chan_tooltip_filter = self.install_cursor_tooltip(
         self.cb_4chan_filename,
-        "Overrides other 4chan options. Not working? Uncheck 'Global UTC filenames' above.",
+        "",
     )
     self.cb_4chan_utc_filename = QtWidgets.QCheckBox("CDN media identifier filenames")
     self.cb_4chan_print_date = QtWidgets.QCheckBox("Print date to filenames")
@@ -331,9 +482,9 @@ def build_main_window_ui(self) -> None:
     self.dd_4chan_download_option.addItem("Only videos", "videos")
     self.dd_4chan_download_option.addItem("All images and videos", "all")
     self.cb_booru_md5_filename = QtWidgets.QCheckBox("Only use image MD5 as filename")
-    self.install_cursor_tooltip(
+    self.global_utc_booru_tooltip_filter = self.install_cursor_tooltip(
         self.cb_booru_md5_filename,
-        "Overrides other booru options. Not working? Uncheck 'Global UTC filenames' above.",
+        "",
     )
     self.cb_booru_utc_filename = QtWidgets.QCheckBox("CDN media identifier filenames")
     self.cb_booru_print_date = QtWidgets.QCheckBox("Print date to filenames")
@@ -370,10 +521,40 @@ def build_main_window_ui(self) -> None:
     self.rb_today = QtWidgets.QRadioButton("Use today's date")
     self.rb_upload = QtWidgets.QRadioButton("Use YouTube upload date")
     self.rb_today.setChecked(True)
+    self.cb_youtube_timestamp_thumbnail = QtWidgets.QCheckBox("Timestamp thumbnail")
+    self.install_cursor_tooltip(
+        self.cb_youtube_timestamp_thumbnail,
+        "When a timestamped URL is sent to queue, that frame will be the thumbnail.",
+    )
     self.lbl_youtube_thumbnail = QtWidgets.QLabel("Thumbnail options:")
     self.dd_youtube_thumbnail = NoWheelComboBox()
     self.dd_youtube_thumbnail.addItem("Uploader's thumbnail", "uploader")
     self.dd_youtube_thumbnail.addItem("Community non-clickbait thumbnail", "community")
+    self.youtube_thumbnail_tooltip_filter = self.install_cursor_tooltip(
+        self.dd_youtube_thumbnail,
+        "",
+    )
+    self.cb_youtube_retrieve_subtitles = QtWidgets.QCheckBox("Retrieve YouTube subtitles")
+    self.cb_suno_watermark = QtWidgets.QCheckBox("Wipe Suno watermark")
+    self.install_cursor_tooltip(
+        self.cb_suno_watermark,
+        "Removes Suno links and its original watermark while retaining mapped song metadata.",
+    )
+    self.cb_suno_skip_ai_art = QtWidgets.QCheckBox("Do not import AI-generated thumbnail/album art")
+    self.install_cursor_tooltip(
+        self.cb_suno_skip_ai_art,
+        "Leaves Suno thumbnail and album artwork out of the downloaded MP3.",
+    )
+    self.cb_suno_retry_songs = QtWidgets.QCheckBox("Retry songs automatically")
+    self.cb_suno_double_click_play = QtWidgets.QCheckBox("Double click opens song in default media player")
+    self.install_cursor_tooltip(
+        self.cb_suno_retry_songs,
+        "Continuously attempts incomplete songs until a full download occurs.",
+    )
+    self.pb_suno_properties = QtWidgets.QPushButton("Windows properties...")
+    self.lbl_youtube_subtitle_language = QtWidgets.QLabel("YouTube subtitle language:")
+    self.dd_youtube_subtitle_language = NoWheelComboBox()
+    populate_subtitle_language_combo(self.dd_youtube_subtitle_language)
     self.lbl_sponsorblock = QtWidgets.QLabel("SponsorBlock:")
     self.dd_sponsorblock = NoWheelComboBox()
     self.dd_sponsorblock.addItem("Add skip chapters", "chapters")
@@ -392,10 +573,10 @@ def build_main_window_ui(self) -> None:
     self.pb_update = QtWidgets.QPushButton("Force update dependencies")
     self.pb_site_blacklist = QtWidgets.QPushButton("Site blacklist")
     self.color_controls = {"ui": {}, "log": {}}
-    self.pb_saved_color_schemes = QtWidgets.QPushButton("Saved color schemes")
-    self.pb_reset_all_colors = QtWidgets.QPushButton("Reset all colors to default")
-    self.pb_reset_ui_colors = QtWidgets.QPushButton("Reset only UI colors to default")
-    self.pb_reset_log_colors = QtWidgets.QPushButton("Reset only Log colors to default")
+    self.pb_saved_color_schemes = QtWidgets.QPushButton("Color schemes")
+    self.pb_reset_all_colors = QtWidgets.QPushButton("Reset all colors")
+    self.pb_reset_ui_colors = QtWidgets.QPushButton("Reset UI colors")
+    self.pb_reset_log_colors = QtWidgets.QPushButton("Reset log colors")
 
     def option_row(widget):
         row = QtWidgets.QHBoxLayout()
@@ -453,6 +634,8 @@ def build_main_window_ui(self) -> None:
         "success": "Color used for successful UI status indicators.",
         "error": "Color used for failed UI status indicators.",
         "warning": "Color used for waiting or attention UI status indicators.",
+        "catalog_unlisted": "Color used for catalog videos that became unlisted.",
+        "disabled_control": "Color used for controls disabled by another option.",
     }
 
     def color_row(section, key, label, default):
@@ -508,9 +691,15 @@ def build_main_window_ui(self) -> None:
         option_row(self.cb_shutdown),
         option_row(self.cb_extract_clipboard_urls),
         option_row(self.cb_autostart),
+        option_row(self.cb_batch_download_folders),
         option_row(self.cb_remember_window_position),
         option_row(self.cb_ontop),
         option_row(self.cb_run_on_startup),
+        option_row(self.cb_experimental_intro_trim),
+        two_item_row(
+            self.lbl_experimental_intro_trim_margin,
+            self.dd_experimental_intro_trim_margin,
+        ),
         two_item_row(self.lbl_font_size, self.dd_font_size),
         two_item_row(self.lbl_filesize_format, self.dd_filesize_format),
         default_sleep_row(),
@@ -524,10 +713,33 @@ def build_main_window_ui(self) -> None:
         option_row(self.cb_instagram_social_filename),
         option_row(self.cb_twitter_social_filename),
         option_row(self.cb_sadpanda_disable_date),
+        option_row(self.cb_archive_org_disable_date),
         two_item_row(self.lbl_filename_character_limit, self.sb_filename_character_limit),
         self.lbl_filename,
         self.dd_filename,
         self.dd_date,
+    ])
+    add_section("Catalog", [
+        option_row(self.cb_enable_catalog),
+        option_row(self.cb_catalog_blur_sensitive_default),
+        option_row(self.cb_catalog_double_click_full_post),
+        self.catalog_platforms_widget,
+    ])
+    add_section("TV and Movies", [
+        option_row(self.cb_episode_detection),
+        option_row(self.cb_retrieve_subtitles),
+        two_item_row(self.lbl_tv_movie_subtitle_language, self.dd_tv_movie_subtitle_language),
+        self.tv_movie_filename_options,
+    ])
+    add_section("Articles && eCommerce", [
+        option_row(self.cb_article_dark_mode),
+        option_row(self.cb_article_embed_social_media),
+        option_row(self.cb_article_download_social_media),
+        option_row(self.pb_article_social_replies),
+        option_row(self.pb_article_include_comments),
+        option_row(self.pb_article_include_reviews),
+        option_row(self.cb_suppress_article_oversize_warning),
+        option_row(self.cb_suppress_article_count_warning),
     ])
     self.sponsorblock_section = CollapsibleSection("SponsorBlock")
     for sponsorblock_item in [
@@ -537,10 +749,22 @@ def build_main_window_ui(self) -> None:
     ]:
         self.sponsorblock_section.content_layout.addLayout(sponsorblock_item)
     add_section("YouTube", [
+        option_row(self.cb_youtube_download_full_playlist),
+        option_row(self.cb_youtube_retrieve_subtitles),
+        two_item_row(self.lbl_youtube_subtitle_language, self.dd_youtube_subtitle_language),
+        option_row(self.cb_youtube_timestamp_thumbnail),
         two_item_row(self.lbl_youtube_thumbnail, self.dd_youtube_thumbnail),
         self.lbl_date,
         date_opt_layout,
         self.sponsorblock_section,
+    ])
+    add_section("Suno", [
+        option_row(self.cb_suno_watermark),
+        option_row(self.cb_suno_skip_ai_art),
+        option_row(self.cb_suno_retry_songs),
+        option_row(self.cb_suno_double_click_play),
+        option_row(self.pb_suno_properties),
+        option_row(QtWidgets.QLabel("Format: MP3")),
     ])
     add_section("4chan", [
         option_row(self.cb_4chan_filename),
@@ -564,18 +788,21 @@ def build_main_window_ui(self) -> None:
         self.pb_reset_log_colors,
     ):
         self.color_scheme_section.content_layout.addWidget(scheme_button, 0, QtCore.Qt.AlignmentFlag.AlignLeft)
-    add_section("Color Coding", [
+    add_section("Appearance", [
         self.ui_color_section,
         self.log_color_section,
         self.color_scheme_section,
     ])
     self.options_layout.addStretch()
 
+    self.pb_catalog = QtWidgets.QPushButton("Catalog")
+    self.pb_catalog.setVisible(False)
     self.pb_clear_urls = QtWidgets.QPushButton("Clear URL list")
     self.pb_send_to_queue = QtWidgets.QPushButton("Send to queue")
-    
+
     btn_layout = QtWidgets.QHBoxLayout()
     btn_layout.addStretch()
+    btn_layout.addWidget(self.pb_catalog)
     btn_layout.addWidget(self.pb_clear_urls)
     btn_layout.addWidget(self.pb_send_to_queue)
     self.gridLayout.addLayout(btn_layout, 1, 1, 1, 4)
@@ -635,6 +862,7 @@ def build_main_window_ui(self) -> None:
     self.log_page_layout.addWidget(self.log_widget)
     self.log_widget.document().contentsChanged.connect(self.update_log_highlights)
     self.log_search_bar = QtWidgets.QFrame()
+    self.log_search_bar.setObjectName("logSearchBar")
     self.log_search_bar.setStyleSheet(search_bar_stylesheet())
     search_layout = QtWidgets.QHBoxLayout(self.log_search_bar)
     search_layout.setContentsMargins(8, 4, 4, 4)
@@ -695,4 +923,3 @@ def build_main_window_ui(self) -> None:
     self.force_quit_shortcut = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Shift+Q"), self)
     self.force_quit_shortcut.setContext(QtCore.Qt.ShortcutContext.ApplicationShortcut)
     self.force_quit_shortcut.activated.connect(self.force_quit)
-

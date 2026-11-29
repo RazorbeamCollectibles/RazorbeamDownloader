@@ -23,7 +23,7 @@ MEDIA_HOST_PARTS = ("donmai.us", _E621_HOST, _GELBOORU_HOST, _ALT_BOORU_HOST)
 
 def is_booru_url(link: str) -> bool:
     try:
-        host = urlparse(link).netloc.lower().lstrip("www.")
+        host = urlparse(link).netloc.lower().removeprefix("www.")
         return any(host == part or host.endswith(f".{part}") for part in HOST_PARTS)
     except Exception:
         return False
@@ -31,7 +31,7 @@ def is_booru_url(link: str) -> bool:
 
 def is_booru_media_url(link: str) -> bool:
     try:
-        host = urlparse(link).netloc.lower().lstrip("www.")
+        host = urlparse(link).netloc.lower().removeprefix("www.")
         return any(host == part or host.endswith(f".{part}") for part in MEDIA_HOST_PARTS)
     except Exception:
         return False
@@ -39,7 +39,7 @@ def is_booru_media_url(link: str) -> bool:
 
 def media_referer(link: str) -> str | None:
     try:
-        host = urlparse(link).netloc.lower().lstrip("www.")
+        host = urlparse(link).netloc.lower().removeprefix("www.")
     except Exception:
         return None
     if host.endswith("donmai.us"):
@@ -83,7 +83,7 @@ def resolve_full_media_url(link: str) -> str:
 def _original_media_candidates(link: str) -> list[str]:
     try:
         parsed = urlparse(link)
-        host = parsed.netloc.lower().lstrip("www.")
+        host = parsed.netloc.lower().removeprefix("www.")
         path = parsed.path
         rewritten = None
         if host.endswith("donmai.us") and "/sample/" in path:
@@ -108,7 +108,7 @@ def _original_media_candidates(link: str) -> list[str]:
 def is_booru_batch_url(link: str) -> bool:
     try:
         parsed = urlparse(link)
-        host = parsed.netloc.lower().lstrip("www.")
+        host = parsed.netloc.lower().removeprefix("www.")
         query = urllib.parse.parse_qs(parsed.query)
         if host in HTML_FALLBACK_HOSTS:
             return query.get("page", [""])[0] == "post" and query.get("s", [""])[0] == "list"
@@ -128,7 +128,7 @@ def media_mode(config: dict) -> str:
 def is_gelbooru_post_url(link: str) -> bool:
     try:
         parsed = urlparse(link)
-        if parsed.netloc.lower().lstrip("www.") not in HTML_FALLBACK_HOSTS:
+        if parsed.netloc.lower().removeprefix("www.") not in HTML_FALLBACK_HOSTS:
             return False
         query = urllib.parse.parse_qs(parsed.query)
         return query.get("page", [""])[0] == "post" and query.get("s", [""])[0] == "view" and bool(query.get("id"))
@@ -139,7 +139,7 @@ def is_gelbooru_post_url(link: str) -> bool:
 def is_gelbooru_list_url(link: str) -> bool:
     try:
         parsed = urlparse(link)
-        if parsed.netloc.lower().lstrip("www.") not in HTML_FALLBACK_HOSTS:
+        if parsed.netloc.lower().removeprefix("www.") not in HTML_FALLBACK_HOSTS:
             return False
         query = urllib.parse.parse_qs(parsed.query)
         return query.get("page", [""])[0] == "post" and query.get("s", [""])[0] == "list"

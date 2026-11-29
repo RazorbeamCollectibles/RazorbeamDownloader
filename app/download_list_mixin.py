@@ -3,55 +3,117 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import threading
+from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from color_theme import halted_progress_bar_stylesheet, progress_bar_stylesheet
 from ui.option_widgets import SelectAllDoubleSpinBox
-from url_rules import is_ehentai_url
+from url_rules import is_ehentai_url, is_reddit_url
 from utils import ItemRoles, RESOURCE_ROOT, TreeColumn
 
 logger = logging.getLogger(__name__)
-_QTA_MODULE = None
-
-
-def qta_icon(name: str) -> QtGui.QIcon:
-    global _QTA_MODULE
-    try:
-        if _QTA_MODULE is None:
-            import qtawesome as qta
-
-            _QTA_MODULE = qta
-        return _QTA_MODULE.icon(name)
-    except Exception:
-        return QtGui.QIcon()
-
-
 class DownloadListMixin:
     def cancel_in_progress(self):
-        if not self.workers:
+        if not self.workers and not self.to_dl:
             return
+
+        def mark_cancelled(worker):
+            item = getattr(worker, "item", None)
+            if item is None:
+                return
+            item.setText(TreeColumn.STATUS, "⚠️")
+            item.setData(0, ItemRoles.HaltedProgressRole, True)
+            progress = self.tw.itemWidget(item, TreeColumn.PROGRESS)
+            if progress is not None:
+                progress.setStyleSheet(halted_progress_bar_stylesheet())
+
+        pending_workers = list(self.to_dl.items())
+        self.to_dl.clear()
+        for worker_id, worker in pending_workers:
+            worker.stop()
+            mark_cancelled(worker)
+            logger.info(f"Download ({worker_id}) cancelled before its download lane started.")
 
         for worker_id, worker in list(self.workers.items()):
             worker.stop()
-            item = getattr(worker, "item", None)
-            if item is not None:
-                item.setText(TreeColumn.STATUS, "⚠️")
-                item.setData(0, ItemRoles.HaltedProgressRole, True)
-                progress = self.tw.itemWidget(item, TreeColumn.PROGRESS)
-                if progress is not None:
-                    progress.setStyleSheet(halted_progress_bar_stylesheet())
+            mark_cancelled(worker)
             logger.info(f"Download ({worker_id}) cancellation requested.")
+
+        logger.info(
+            f"Cancel all downloads: {len(self.workers)} active cancellation request(s), "
+            f"{len(pending_workers)} queued download(s) cancelled."
+        )
+        self.pb_download.setEnabled(bool(self.workers))
 
     def open_folder(self, path):
         QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(path))
 
+    @staticmethod
+    def _completed_webpage_path(item) -> Path | None:
+        if item.text(TreeColumn.STATUS) not in ("\u2705", "Finished"):
+            return None
+        for value in item.data(0, ItemRoles.SavedFilesRole) or []:
+            path = Path(value)
+            if path.suffix.casefold() in {".html", ".htm"} and path.is_file():
+                return path
+        return None
+
+    def download_webpage_assets_separately(self, html_path: Path) -> None:
+        logger.info(f'Extracting embedded web page assets from "{html_path.name}"...')
+
+        def run() -> None:
+            try:
+                from webpage_assets import extract_offline_webpage_assets
+
+                extract_offline_webpage_assets(html_path, logger)
+            except Exception as exc:
+                logger.error(f"Web page asset extraction failed: {exc}")
+
+        threading.Thread(
+            target=run,
+            name="rbd-webpage-assets",
+            daemon=True,
+        ).start()
+
+    @staticmethod
+    def _pending_preview_replacement(item):
+        value = item.data(0, ItemRoles.PreviewReplacementRole)
+        if not isinstance(value, dict):
+            return None
+        temporary = Path(str(value.get("temporary") or ""))
+        target = Path(str(value.get("target") or ""))
+        if temporary.is_file() and target.is_file():
+            return temporary, target
+        item.setData(0, ItemRoles.PreviewReplacementRole, None)
+        return None
+
+    def continue_preview_replacement(self, item, temporary: Path, target: Path) -> None:
+        download_id = item.data(0, ItemRoles.IdRole)
+        try:
+            os.replace(temporary, target)
+        except PermissionError:
+            logger.info(
+                f"Download ({download_id}) Preview frame replacement still paused because the video "
+                "is open in another program. Close it and use Continue preview replacement again."
+            )
+            return
+        except OSError as exc:
+            logger.warning(
+                f"Download ({download_id}) Preview frame replacement could not continue; "
+                f"original file kept: {exc}"
+            )
+            return
+        item.setData(0, ItemRoles.PreviewReplacementRole, None)
+        logger.info(f"Download ({download_id}) Preview frame replacement continued successfully.")
+
     def open_menu(self, position):
         menu = QtWidgets.QMenu()
 
-        delete_action = menu.addAction(qta_icon("mdi6.trash-can"), "Delete")
-        copy_url_action = menu.addAction(qta_icon("mdi6.content-copy"), "Copy URL")
-        open_folder_action = menu.addAction(qta_icon("mdi6.folder-open"), "Open Folder")
+        delete_action = menu.addAction("Delete")
+        copy_url_action = menu.addAction("Copy URL")
+        open_folder_action = menu.addAction("Open Folder")
 
         item = self.tw.itemAt(position)
 
@@ -64,14 +126,30 @@ class DownloadListMixin:
             row_is_halted = (
                 bool(item.data(0, ItemRoles.HaltedProgressRole))
                 and not row_is_active
-                and item.text(TreeColumn.STATUS) == "\u26a0\ufe0f"
             )
             cancel_row_action = None
             resume_row_action = None
+            webpage_retry_action = None
+            webpage_assets_action = None
+            preview_replacement_action = None
             if row_is_active:
-                cancel_row_action = menu.addAction(qta_icon("mdi6.cancel"), "Cancel this download")
+                cancel_row_action = menu.addAction("Cancel this download")
             elif row_is_halted:
-                resume_row_action = menu.addAction(qta_icon("mdi6.play"), "Resume this download")
+                resume_row_action = menu.addAction("Continue (interrupted) download")
+            webpage_retry_action = menu.addAction(
+                "Download webpage with embeds"
+                if is_reddit_url(item_link)
+                else "Retry as webpage/article"
+            )
+            webpage_retry_action.setEnabled(not row_is_active)
+            completed_webpage = self._completed_webpage_path(item)
+            if not row_is_active and completed_webpage is not None:
+                webpage_assets_action = menu.addAction(
+                    "Download all web page assets separately"
+                )
+            pending_preview_replacement = self._pending_preview_replacement(item)
+            if not row_is_active and pending_preview_replacement is not None:
+                preview_replacement_action = menu.addAction("Continue preview replacement")
             current_sleep = item.data(0, ItemRoles.SleepSecondsRole)
             if current_sleep is None and worker is not None:
                 current_sleep = getattr(worker, "sleep_seconds", None)
@@ -92,6 +170,12 @@ class DownloadListMixin:
                 self.cancel_download_item(item)
             elif action == resume_row_action:
                 self.resume_download_item(item)
+            elif action == webpage_retry_action:
+                self.retry_download_item(item, as_webpage=True)
+            elif action == webpage_assets_action:
+                self.download_webpage_assets_separately(completed_webpage)
+            elif action == preview_replacement_action:
+                self.continue_preview_replacement(item, *pending_preview_replacement)
             elif action == sleep_action:
                 if is_ehentai_url(item_link):
                     self.show_sadpanda_sleep_locked_dialog()
@@ -171,7 +255,7 @@ class DownloadListMixin:
         progress = self.tw.itemWidget(item, TreeColumn.PROGRESS)
         if progress is not None:
             progress.setStyleSheet(halted_progress_bar_stylesheet())
-        logger.info(f"Download ({item_id}) cancellation requested. Right-click again to resume.")
+        logger.info(f"Download ({item_id}) cancellation requested. Right-click again to continue.")
         self.schedule_pending_downloads()
         self.pb_download.setEnabled(bool(self.workers))
 
@@ -215,6 +299,15 @@ class DownloadListMixin:
 
     def on_item_double_clicked(self, item, column):
         status = item.text(TreeColumn.STATUS)
+        if status in ("Finished", "\u2705") and self.config.get("general", {}).get("suno_double_click_play", False):
+            from downloaders.suno import is_suno_song_url
+
+            if is_suno_song_url(item.data(0, ItemRoles.LinkRole) or ""):
+                for saved in item.data(0, ItemRoles.SavedFilesRole) or []:
+                    path = Path(saved)
+                    if path.is_file() and path.suffix.casefold() == ".mp3":
+                        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(path.resolve())))
+                        return
         if status in ("\u2b07\ufe0f", "\u2757"):
             finished_file = self._finished_sibling_file(item)
             if finished_file:
@@ -276,7 +369,7 @@ class DownloadListMixin:
         else:
             self.open_folder(os.path.dirname(filepath))
 
-    def retry_download_item(self, item):
+    def retry_download_item(self, item, as_webpage: bool = False):
         link = item.data(0, ItemRoles.LinkRole)
         path = item.data(0, ItemRoles.PathRole) or self.le_path.text()
         preset = item.data(0, ItemRoles.PresetRole) or self.dd_preset.currentText()
@@ -287,7 +380,7 @@ class DownloadListMixin:
         old_id = item.data(0, ItemRoles.IdRole)
         if old_id in self.workers:
             return
-        if bool(item.data(0, ItemRoles.HaltedProgressRole)):
+        if bool(item.data(0, ItemRoles.HaltedProgressRole)) and not as_webpage:
             logger.info(f"Download ({old_id}) resuming. Continuing where possible.")
 
         new_id = self.index
@@ -298,6 +391,7 @@ class DownloadListMixin:
         item.setText(TreeColumn.STATUS, "⏳")
         item.setText(TreeColumn.BATCH, "-")
         item.setData(0, ItemRoles.HaltedProgressRole, False)
+        item.setData(0, ItemRoles.WebpageRetryRole, bool(as_webpage))
         pb = self.tw.itemWidget(item, TreeColumn.PROGRESS)
         if pb:
             pb.setValue(0)
@@ -306,7 +400,10 @@ class DownloadListMixin:
         worker = self.create_download_worker(item, config, link, path, preset)
         source_id = item.data(0, ItemRoles.ResumeSourceIdRole) or old_id
         item.setData(0, ItemRoles.ResumeSourceIdRole, source_id)
-        logger.info(f"Resuming cancelled download ({new_id}) from Download ({source_id}): {link}")
+        if as_webpage:
+            logger.info(f"Retrying Download ({source_id}) as webpage in Download ({new_id}): {link}")
+        else:
+            logger.info(f"Resuming cancelled download ({new_id}) from Download ({source_id}): {link}")
         self.queue_worker(new_id, worker, autostart=True)
 
     def clear_downloads(self):

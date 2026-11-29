@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from cancellation_runtime import sleep_interruptibly
-from downloaders.filename import format_file_size, get_unique_path
+from downloaders.filename import get_unique_path
 from http_client import chrome_html_headers, chrome_session, curl_requests
 from tool_paths import tool_or_name
 from utils import TreeColumn
@@ -27,7 +27,6 @@ def download_segmented_site(worker, logger):
     self = worker
     try:
         requests = curl_requests()
-        from concurrent.futures import ThreadPoolExecutor
     except Exception as e:
         logger.error(f"Download ({self.id}) curl_cffi is required for Segmented site downloads: {e}")
         self.signals.progress.emit(self.item, [
@@ -40,7 +39,7 @@ def download_segmented_site(worker, logger):
     movie_name = movie_url.rstrip('/').split('/')[-1]
 
     self.signals.progress.emit(self.item, [
-        (TreeColumn.TITLE, f"Connecting to Segmented site..."),
+        (TreeColumn.TITLE, "Connecting to Segmented site..."),
         (TreeColumn.STATUS, "⏳"),
     ])
 
@@ -174,7 +173,7 @@ def download_segmented_site(worker, logger):
             m3u8_line = line.strip()
             break
     if not m3u8_line:
-        m3u8_line = [l.strip() for l in playlist.splitlines() if l.strip() and not l.startswith("#")][-1]
+        m3u8_line = [line.strip() for line in playlist.splitlines() if line.strip() and not line.startswith("#")][-1]
 
     # 5. Fetch video.m3u8 segment index
     video_m3u8_url = f"https://surrit.com/{uuid}/{m3u8_line}"
@@ -250,7 +249,7 @@ def download_segmented_site(worker, logger):
                         percent = f"{downloaded_count / total_segments * 100:.1f}%"
                         elapsed = time.time() - start_time
                         speed_bps = total_bytes / elapsed if elapsed > 0 else 0
-                        speed_str = f"{speed_bps / 1_000_000:.2f} MB/s" if speed_bps > 0 else "N/A"
+                        f"{speed_bps / 1_000_000:.2f} MB/s" if speed_bps > 0 else "N/A"
 
                         self.signals.progress.emit(self.item, [
                             (TreeColumn.PROGRESS, percent),
@@ -319,7 +318,6 @@ def download_segmented_site(worker, logger):
         str(final_output_path.resolve())
     ]
 
-    import subprocess
     try:
         logger.info(f"Download ({self.id}) Merging segments with FFmpeg...")
         result = self._run_tracked_process(

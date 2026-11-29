@@ -11,12 +11,13 @@ ARCHIVE_HOSTS = (
     "archiveofsins.com",
     "archived.moe",
     "arch.b4k.co",
+    "arch.b4k.dev",
     "desuarchive.org",
 )
 
 
 def _host(link: str) -> str:
-    return urlparse(link).netloc.lower().lstrip("www.")
+    return urlparse(link).netloc.lower().removeprefix("www.")
 
 
 def is_archive_url(link: str) -> bool:
@@ -30,7 +31,7 @@ def is_archive_url(link: str) -> bool:
 def is_thread_url(link: str) -> bool:
     try:
         parsed = urlparse(link)
-        host = parsed.netloc.lower().lstrip("www.")
+        host = parsed.netloc.lower().removeprefix("www.")
         return (
             host == "boards.4chan.org" and "/thread/" in parsed.path
         ) or (is_archive_url(link) and "/thread/" in parsed.path)

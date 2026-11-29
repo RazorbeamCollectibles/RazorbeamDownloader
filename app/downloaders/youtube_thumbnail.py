@@ -4,9 +4,11 @@ import json
 import logging
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -22,7 +24,6 @@ VIDEO_EXTENSIONS = {"mp4", "webm", "m4v", "mov", "avi", "mkv"}
 
 
 def is_playable_video_file(worker, path: Path) -> bool:
-    self = worker
     if not path or not path.exists() or not path.is_file():
         return False
     if path.suffix.lower() in {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".avif", ".mp3", ".m4a", ".flac", ".wav"}:
@@ -65,7 +66,6 @@ def is_playable_video_file(worker, path: Path) -> bool:
         return False
 
 def probe_video_duration(worker, path: Path) -> float | None:
-    self = worker
     if not path or not path.exists() or not path.is_file():
         return None
     ffprobe_exe = installed_or_system_tool("ffprobe")
@@ -119,7 +119,6 @@ def track_final_video_candidate(worker) -> Path | None:
     return video_path
 
 def dearrow_thumbnail_selection(worker, video_id: str, duration: float | None) -> tuple[float | None, bool]:
-    self = worker
     if not video_id:
         return None, False
     query = urllib.parse.urlencode({"videoID": video_id})
@@ -155,12 +154,7 @@ def dearrow_thumbnail_selection(worker, video_id: str, duration: float | None) -
     return None, False
 
 
-def dearrow_thumbnail_timestamp(worker, video_id: str, duration: float | None) -> float | None:
-    timestamp, _used_random_fallback = dearrow_thumbnail_selection(worker, video_id, duration)
-    return timestamp
-
 def fetch_dearrow_thumbnail(worker, video_id: str, timestamp: float, video_path: Path) -> Path | None:
-    self = worker
     if not video_id:
         return None
     query = urllib.parse.urlencode({"videoID": video_id, "time": f"{timestamp:.6f}"})
@@ -194,14 +188,28 @@ def extract_thumbnail_frame(worker, video_path: Path, timestamp: float) -> Path 
     if not ffmpeg_exe:
         return None
     thumb_path = video_path.with_name(f"{video_path.stem}.thumbnail.jpg")
+    deadline = time.monotonic() + 30.0
+    timed_out = False
+
+    def stop_hung_extraction(process):
+        nonlocal timed_out
+        if process.poll() is None and time.monotonic() >= deadline:
+            timed_out = True
+            process.kill()
+
     try:
         result = self._run_tracked_process(
             [
                 ffmpeg_exe,
                 "-y",
                 "-loglevel", "error",
+                "-threads", str(min(8, os.cpu_count() or 4)),
                 "-ss", f"{max(0.0, timestamp):.3f}",
                 "-i", str(video_path),
+                "-map", "0:V:0",
+                "-an",
+                "-sn",
+                "-dn",
                 "-frames:v", "1",
                 "-q:v", "2",
                 str(thumb_path),
@@ -209,11 +217,99 @@ def extract_thumbnail_frame(worker, video_path: Path, timestamp: float) -> Path 
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            on_wait=stop_hung_extraction,
         )
         if result.returncode == 0 and thumb_path.is_file():
             return thumb_path
+        if timed_out:
+            logger.warning(
+                f"Download ({self.id}) Timestamp thumbnail frame extraction exceeded 30 seconds; "
+                "FFmpeg was terminated."
+            )
     except Exception:
         return None
+    return None
+
+
+def stage_timestamp_video(worker, video_path: Path) -> tuple[Path, Path] | None:
+    self = worker
+    final_path = Path(video_path)
+    processing_dir = final_path.parent / ".rbd-processing"
+    staged_path = processing_dir / f"{final_path.name}.{self.id}.timestamp"
+    try:
+        processing_dir.mkdir(exist_ok=True)
+        os.replace(final_path, staged_path)
+    except OSError:
+        return None
+    self._created_files = [
+        staged_path if Path(path) == final_path else Path(path)
+        for path in self._created_files
+    ]
+    if self._last_saved_path and Path(self._last_saved_path) == final_path:
+        self._last_saved_path = staged_path
+    return staged_path, final_path
+
+
+def publish_timestamp_video(worker, staged_path: Path, final_path: Path) -> bool:
+    self = worker
+    try:
+        os.replace(staged_path, final_path)
+    except OSError:
+        return False
+    self._created_files = list(dict.fromkeys(
+        final_path if Path(path) == staged_path else Path(path)
+        for path in self._created_files
+    ))
+    self._last_saved_path = final_path
+    try:
+        staged_path.parent.rmdir()
+    except OSError:
+        pass
+    return True
+
+
+def _timestamp_value_seconds(value: str) -> float | None:
+    value = urllib.parse.unquote(str(value or "")).strip().casefold()
+    if not value:
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?s?", value):
+        return float(value.removesuffix("s"))
+    if re.fullmatch(r"\d{1,3}(?::\d{1,2}){1,2}", value):
+        parts = [float(part) for part in value.split(":")]
+        total = 0.0
+        for part in parts:
+            total = total * 60 + part
+        return total
+    match = re.fullmatch(
+        r"(?:(?P<h>\d+(?:\.\d+)?)h)?(?:(?P<m>\d+(?:\.\d+)?)m)?(?:(?P<s>\d+(?:\.\d+)?)s)?",
+        value,
+    )
+    if not match or not any(match.groupdict().values()):
+        return None
+    return (
+        float(match.group("h") or 0) * 3600
+        + float(match.group("m") or 0) * 60
+        + float(match.group("s") or 0)
+    )
+
+
+def youtube_url_timestamp(link: str) -> float | None:
+    try:
+        parsed = urllib.parse.urlparse(str(link or ""))
+        query = urllib.parse.parse_qs(parsed.query)
+        fragment = urllib.parse.parse_qs(parsed.fragment)
+    except Exception:
+        return None
+    for values in (query.get("t"), query.get("start"), fragment.get("t")):
+        if not values:
+            continue
+        seconds = _timestamp_value_seconds(values[0])
+        if seconds is not None and seconds >= 0:
+            return seconds
+    if parsed.fragment and "=" not in parsed.fragment:
+        seconds = _timestamp_value_seconds(parsed.fragment)
+        if seconds is not None and seconds >= 0:
+            return seconds
     return None
 
 def embed_thumbnail_image(worker, video_path: Path, thumbnail_path: Path, duration: float | None = None) -> bool:
@@ -221,7 +317,7 @@ def embed_thumbnail_image(worker, video_path: Path, thumbnail_path: Path, durati
     ffmpeg_exe = installed_or_system_tool("ffmpeg")
     if not ffmpeg_exe or not video_path.is_file() or not thumbnail_path.is_file():
         return False
-    temp_output = video_path.with_name(f"{video_path.stem}.thumbnail-temp{video_path.suffix}")
+    temp_output = video_path.with_name(f"{video_path.name}.thumbnail-temp.mp4")
     try:
         command = [
                 ffmpeg_exe,
@@ -237,6 +333,7 @@ def embed_thumbnail_image(worker, video_path: Path, thumbnail_path: Path, durati
                 "-c:v:1", "mjpeg",
                 "-disposition:v:1", "attached_pic",
                 "-movflags", "+faststart",
+                "-f", "mp4",
                 str(temp_output),
         ]
         process = subprocess.Popen(
@@ -325,11 +422,59 @@ def apply_youtube_generated_thumbnail(worker, logger) -> None:
     video_path = track_final_video_candidate(self)
     if not video_path:
         return
+    timestamp_thumbnail = bool(
+        self.config.get("general", {}).get("youtube_timestamp_thumbnail", False)
+    )
     mode = self.config.get("general", {}).get("youtube_thumbnail_option", "uploader")
-    if mode != "community":
+    timestamp = (
+        youtube_url_timestamp(
+            getattr(self, "source_link", "") or getattr(self, "link", "")
+        )
+        if timestamp_thumbnail
+        else None
+    )
+    if timestamp is None and mode != "community":
+        if timestamp_thumbnail:
+            logger.info(
+                f"Download ({self.id}) Timestamp thumbnail enabled, but URL contains no timestamp; "
+                "using the configured uploader thumbnail."
+            )
         return
     duration = probe_video_duration(self, video_path)
     if not duration or duration <= 0:
+        return
+
+    if timestamp is not None:
+        timestamp = max(0.0, min(float(timestamp), max(0.0, duration - 0.1)))
+        logger.info(
+            f"Download ({self.id}) Timestamp thumbnail: extracting frame at {timestamp:.1f}s via ffmpeg."
+        )
+        staged = stage_timestamp_video(self, video_path)
+        if not staged:
+            logger.warning(f"Download ({self.id}) Timestamp thumbnail could not stage the final video.")
+            return
+        staged_path, final_path = staged
+        try:
+            thumbnail_path = extract_thumbnail_frame(self, staged_path, timestamp)
+            if not thumbnail_path:
+                logger.warning(f"Download ({self.id}) Timestamp thumbnail frame extraction failed.")
+                return
+            try:
+                if embed_thumbnail_image(self, staged_path, thumbnail_path, duration):
+                    logger.info(f"Download ({self.id}) Timestamp frame attached as MP4 cover via ffmpeg.")
+                else:
+                    logger.warning(f"Download ({self.id}) Timestamp thumbnail embedding failed.")
+            finally:
+                try:
+                    thumbnail_path.unlink()
+                except Exception:
+                    pass
+        finally:
+            if not publish_timestamp_video(self, staged_path, final_path):
+                logger.error(
+                    f"Download ({self.id}) Timestamp thumbnail finished, but the final MP4 could not be published. "
+                    f"The video remains in {staged_path.parent}."
+                )
         return
 
     video_id = youtube_video_id(self.link)

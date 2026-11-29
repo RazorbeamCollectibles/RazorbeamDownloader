@@ -1,3 +1,4 @@
+import os
 import subprocess
 import threading
 
@@ -27,10 +28,23 @@ class ProcessTracker:
         try:
             if process.poll() is None:
                 process.kill()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    if os.name == "nt":
+                        subprocess.run(
+                            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            creationflags=subprocess.CREATE_NO_WINDOW,
+                            check=False,
+                        )
+                    process.wait(timeout=5)
         except Exception:
             pass
 
     def run(self, args, should_cancel, cancellation_exception_factory, **kwargs):
+        on_wait = kwargs.pop("on_wait", None)
         process = subprocess.Popen(args, **kwargs)
         self.set(process)
         try:
@@ -43,5 +57,10 @@ class ProcessTracker:
                         self.terminate()
                         process.communicate()
                         raise cancellation_exception_factory()
+                    if on_wait is not None:
+                        try:
+                            on_wait(process)
+                        except Exception:
+                            pass
         finally:
             self.clear(process)

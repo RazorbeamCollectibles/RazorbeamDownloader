@@ -1,9 +1,13 @@
 [general]
+experimental_intro_trim = false
+experimental_intro_trim_margin_ms = 500
 current_preset = 0
 path = ""
+output_directory_history = []
 global_args = ""
 update_ytdlp = true
 autostart = false
+batch_download_folders = false
 extract_clipboard_urls = false
 shutdown_after = false
 geometry = []
@@ -22,6 +26,7 @@ utc_filenames_only = false
 instagram_social_filename = true
 twitter_social_filename = true
 sadpanda_disable_date = false
+archive_org_disable_date = false
 filename_character_limit = 100
 4chan_remember_download_option = false
 4chan_remembered_download_option = ""
@@ -35,6 +40,20 @@ font_size_mode = 0
 filesize_format = "binary"
 col_ratios = [0.448, 0.110, 0.215, 0.072, 0.155]
 run_on_startup = false
+article_dark_mode = false
+article_embed_social_media = false
+article_download_social_media = false
+article_include_comments = false
+article_include_reviews = false
+article_comment_limit = 5
+article_review_limit = 5
+article_social_reply_limit = 5
+suno_watermark = true
+suno_skip_ai_art = false
+suno_retry_songs = false
+suno_double_click_play = false
+suppress_article_oversize_warning = false
+suppress_article_count_warning = false
 site_blacklist = []
 sponsorblock_disabled = false
 sponsorblock_chapters = true
@@ -42,11 +61,38 @@ sponsorblock_remove = false
 sponsorblock_mode = "chapters"
 sponsorblock_categories = ["sponsor", "selfpromo", "interaction", "intro", "outro", "preview", "poi_highlight", "music_offtopic"]
 youtube_thumbnail_option = "community"
+youtube_timestamp_thumbnail = false
 default_sleep_seconds = 1.25
 
+[catalog]
+enabled = true
+blur_sensitive_entries_by_default = false
+double_click_social_full_post = true
+privacy_defaults_version = 2
+
+[catalog.platforms]
+
+[youtube]
+download_full_playlist_from_url = false
+retrieve_subtitles = false
+subtitle_language = "ask"
+
+[tv_movies]
+episode_detection = false
+retrieve_subtitles = false
+subtitle_language = "ask"
+preferred_hls_height = 720
+tv_token_order = ["series_name", "season_number", "episode_name", "episode_number", "year", "date"]
+tv_active_tokens = ["series_name", "season_number", "episode_name", "episode_number", "year"]
+movie_token_order = ["movie_name", "series_name", "year", "date"]
+movie_active_tokens = ["movie_name", "series_name", "year"]
+anime_token_order = ["series_name", "movie_name", "season_number", "episode_name", "episode_number", "series_collection", "media_type", "year", "date"]
+anime_active_tokens = ["series_name", "movie_name", "season_number", "episode_name", "episode_number", "series_collection", "media_type", "year"]
+anime_title_language = "english"
+
 [presets]
-best = "-f bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
-mp4 = "-f bv*[vcodec^=avc]+ba[ext=m4a]/b"
+best = "-f bv*[ext=mp4][vcodec^=avc]+ba[ext=m4a][acodec^=mp4a]/b[ext=mp4][vcodec^=avc][acodec^=mp4a]/bv*[ext=mp4][vcodec^=avc]+ba[ext=m4a]/b[ext=mp4][vcodec^=avc]/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
+mp4 = "-f bv*[ext=mp4][vcodec^=avc]+ba[ext=m4a][acodec^=mp4a]/b[ext=mp4][vcodec^=avc][acodec^=mp4a]/bv*[ext=mp4][vcodec^=avc]+ba[ext=m4a]/b[ext=mp4][vcodec^=avc]/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
 mp3 = "--extract-audio --audio-format mp3 --audio-quality 0"
 
 [colors.ui]
@@ -57,11 +103,13 @@ panel_hover = "#2a2a2a"
 border = "#303030"
 strong_border = "#404040"
 text = "#ffffff"
+disabled_control = "#3e3e3e"
 accent = "#6802a7"
 progress = "#911bff"
 success = "#00ff00"
 error = "#ff0000"
 warning = "#ffff00"
+catalog_unlisted = "#de6b00"
 restricted_text = "#b5bd68"
 dialog_background = "#1e1e2e"
 dialog_panel = "#313244"

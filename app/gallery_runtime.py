@@ -1,6 +1,12 @@
 import io
 import logging
 import sys
+import threading
+
+
+# gallery-dl configuration is process-global. Downloads and catalog scans must
+# never reconfigure it at the same time.
+GALLERY_OPERATION_LOCK = threading.Lock()
 
 
 class GalleryQuietContext:

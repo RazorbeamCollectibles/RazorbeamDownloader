@@ -8,3 +8,4 @@ gallery-dl
 curl-cffi
 Pillow
 playwright
+mutagen
